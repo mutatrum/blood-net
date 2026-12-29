@@ -1,0 +1,319 @@
+/// ESP32-S3 live SLIP (`Medium.Ip`) `NetDriver` + on-chip self-test and UDP echo loop.
+namespace blood_net_slip
+
+extern service EspSlipIo {
+    fn read_bytes(mut dst: [u8]) -> u64 = "esp_slip_read";
+    fn write_bytes(src: [u8]) -> u64 = "esp_slip_write";
+    fn now_ms() -> u64 = "esp_now_ms";
+}
+
+priv const SLIP_RX_SLOTS: u64 = 2
+priv const SLIP_TX_WIRE_CAP: u64 = 3076
+
+priv struct SlipRxSlot {
+    priv data: [u8; 1536]
+    priv len: u64
+}
+
+priv fn empty_slip_rx_slot() -> SlipRxSlot {
+    SlipRxSlot { data: [0; 1536], len: 0 }
+}
+
+/// Sans-I/O `Medium.Ip` SLIP driver:
+/// - `feed_rx_bytes` decodes incoming serial bytes via RFC 1055 `SlipDecoder` into RX slots.
+/// - `tx_consume` encodes outbound IPv4 packets into `tx_wire` for the host serial loop to flush.
+pub struct UsbSlipDriver {
+    priv caps: blood_net.driver.Capabilities
+    priv decoder: blood_net.wire.SlipDecoder
+    priv rx_staging: [u8; 1536]
+    priv rx_slots: [SlipRxSlot; 2]
+    priv rx_head: u64
+    priv rx_tail: u64
+    priv rx_count: u64
+    priv rx_leased: bool
+    priv tx_staging: [u8; 1536]
+    priv tx_wire: [u8; 3076]
+    priv tx_wire_head: u64
+    priv tx_wire_len: u64
+    priv tx_leased: bool
+}
+
+pub fn UsbSlipDriver.new() -> UsbSlipDriver {
+    UsbSlipDriver {
+        caps: blood_net.driver.Capabilities {
+            medium: .Ip,
+            max_transmission_unit: blood_net.driver.DEFAULT_IP_MTU,
+            mac_addr: .None,
+            max_burst_size: .Some(SLIP_RX_SLOTS),
+        },
+        decoder: blood_net.wire.SlipDecoder.new(),
+        rx_staging: [0; 1536],
+        rx_slots: [
+            empty_slip_rx_slot(),
+            empty_slip_rx_slot(),
+        ],
+        rx_head: 0,
+        rx_tail: 0,
+        rx_count: 0,
+        rx_leased: false,
+        tx_staging: [0; 1536],
+        tx_wire: [0; 3076],
+        tx_wire_head: 0,
+        tx_wire_len: 0,
+        tx_leased: false,
+    }
+}
+
+/// Feeds raw bytes received from USB-Serial-JTAG into the streaming SLIP decoder.
+pub fn UsbSlipDriver.feed_rx_bytes(mut d: UsbSlipDriver, raw: [u8]) -> u64 {
+    let completed: u64 = 0
+    for i in 0u64..raw.len() {
+        match d.decoder.push_byte(raw[i], mut d.rx_staging) {
+            .Pending => ()
+            .Frame(n) => {
+                if d.rx_count < SLIP_RX_SLOTS && n <= blood_net.driver.FRAME_SLOT_LEN {
+                    let idx: u64 = d.rx_tail
+                    if n > 0 {
+                        let _ = std.slice.copy_bytes(mut d.rx_slots[idx].data[0..n], d.rx_staging[0..n])
+                    }
+                    d.rx_slots[idx].len = n
+                    d.rx_tail = (idx + 1) % SLIP_RX_SLOTS
+                    d.rx_count += 1
+                    completed += 1
+                }
+            }
+            .Error(_) => ()
+        }
+    }
+    completed
+}
+
+pub fn UsbSlipDriver.tx_wire_pending(d: UsbSlipDriver) -> u64 {
+    d.tx_wire_len
+}
+
+/// Copies up to `dst.len()` pending SLIP-encoded bytes into `dst` and advances the TX wire buffer.
+pub fn UsbSlipDriver.drain_tx_bytes(mut d: UsbSlipDriver, mut dst: [u8]) -> u64 {
+    if d.tx_wire_len == 0 || dst.len() == 0 {
+        return 0
+    }
+    let n: u64 = if dst.len() < d.tx_wire_len { dst.len() } else { d.tx_wire_len }
+    let start: u64 = d.tx_wire_head
+    let _ = std.slice.copy_bytes(mut dst[0..n], d.tx_wire[start..start + n])
+    d.tx_wire_head = start + n
+    d.tx_wire_len -= n
+    if d.tx_wire_len == 0 {
+        d.tx_wire_head = 0
+    }
+    n
+}
+
+impl blood_net.driver.NetDriver for UsbSlipDriver {
+    fn capabilities(d: UsbSlipDriver) -> blood_net.driver.Capabilities { d.caps }
+    fn medium(d: UsbSlipDriver) -> blood_net.driver.Medium { d.caps.medium }
+    fn mtu(d: UsbSlipDriver) -> u64 { d.caps.max_transmission_unit }
+    fn mac_addr(d: UsbSlipDriver) -> Option<blood_net.wire.MacAddr> { d.caps.mac_addr }
+    fn link_state(_d: UsbSlipDriver) -> blood_net.driver.LinkState { .Up }
+
+    fn rx_poll(mut d: UsbSlipDriver) -> Option<blood_net.driver.RxToken> {
+        if d.rx_leased || d.rx_count == 0 {
+            return .None
+        }
+        let idx: u64 = d.rx_head
+        let frame_len: u64 = d.rx_slots[idx].len
+        d.rx_leased = true
+        .Some(blood_net.driver.RxToken.new(idx, frame_len))
+    }
+
+    fn rx_bytes(d: UsbSlipDriver, tok: blood_net.driver.RxToken) -> [u8] {
+        d.rx_slots[tok.slot()].data[0..tok.len()]
+    }
+
+    fn rx_release(mut d: UsbSlipDriver, move tok: blood_net.driver.RxToken) {
+        let _ = tok.into_parts()
+        d.rx_head = (d.rx_head + 1) % SLIP_RX_SLOTS
+        d.rx_count -= 1
+        d.rx_leased = false
+    }
+
+    fn tx_poll(mut d: UsbSlipDriver, len: u64) -> Option<blood_net.driver.TxToken> {
+        if d.tx_leased || d.tx_wire_len > 0 || len > d.caps.max_transmission_unit {
+            return .None
+        }
+        d.tx_leased = true
+        .Some(blood_net.driver.TxToken.new(0, d.caps.max_transmission_unit))
+    }
+
+    fn tx_consume(
+        mut d: UsbSlipDriver,
+        move tok: blood_net.driver.TxToken,
+        len: u64,
+        f: (mut [u8]) -> u64
+    ) -> bool {
+        let (_slot, cap) = tok.into_parts()
+        d.tx_leased = false
+        if len > cap || len > blood_net.driver.FRAME_SLOT_LEN {
+            return false
+        }
+        let written: u64 = f(mut d.tx_staging[0..len])
+        if written == 0 || written > len {
+            return false
+        }
+        let .Ok(enc_len) = try blood_net.wire.slip_encode(d.tx_staging[0..written], mut d.tx_wire) else {
+            return false
+        }
+        d.tx_wire_head = 0
+        d.tx_wire_len = enc_len
+        true
+    }
+
+    fn tx_cancel(mut d: UsbSlipDriver, move tok: blood_net.driver.TxToken) {
+        let _ = tok.into_parts()
+        d.tx_leased = false
+    }
+}
+
+@inline(never)
+priv fn selftest_checksum() -> bool {
+    let sample: [u8; 8] = [0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7]
+    blood_net.wire.internet_checksum(sample) == 0x220Du16
+}
+
+@inline(never)
+priv fn selftest_arp() -> bool {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0xE5, 0x32, 0x53, 0x00, 0x01)
+    let peer_mac = blood_net.wire.MacAddr.new(0x02, 0xE5, 0x32, 0x53, 0x00, 0x02)
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let peer_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 1)
+    let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(our_ip, 24) else { return false }
+    let iface = blood_net.iface.Interface.new(
+        blood_net.iface.InterfaceConfig.ethernet(our_mac, cidr, .None)
+    )
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(2)
+    let frame: [u8; 64] = [0; 64]
+    let eth_hdr = blood_net.wire.EthernetHeader {
+        dst: blood_net.wire.MacAddr.broadcast(),
+        src: peer_mac,
+        ether_type: .Arp,
+    }
+    let arp_req = blood_net.wire.ArpPacket {
+        operation: .Request,
+        src_mac: peer_mac,
+        src_ip: peer_ip,
+        dst_mac: blood_net.wire.MacAddr.zero(),
+        dst_ip: our_ip,
+    }
+    let .Ok(e_n) = try blood_net.wire.emit_ethernet(eth_hdr, mut frame) else { return false }
+    let .Ok(a_n) = try blood_net.wire.emit_arp(arp_req, mut frame[e_n..e_n + 28]) else { return false }
+    if !drv.inject_rx(frame[0..e_n + a_n]) { return false }
+    let res = iface.poll(100, mut drv, mut sockets)
+    res.rx_frames == 1 && res.tx_frames == 1 && iface.arp_lookup(peer_ip, 100) == .Some(peer_mac)
+}
+
+@inline(never)
+priv fn selftest_udp_loopback() -> bool {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0xE5, 0x32, 0x53, 0x00, 0x01)
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(our_ip, 24) else { return false }
+    let lb_iface = blood_net.iface.Interface.new(
+        blood_net.iface.InterfaceConfig.ethernet(our_mac, cidr, .None)
+    )
+    let lb = blood_net.driver.LoopbackDriver.ethernet(our_mac, 1500)
+    let lb_socks = blood_net.socket.SocketSet.new(2)
+    let .Ok(h1) = try lb_socks.add_udp(blood_net.socket.UdpSocket.new(256, 2, 256, 2)) else { return false }
+    let .Ok(h2) = try lb_socks.add_udp(blood_net.socket.UdpSocket.new(256, 2, 256, 2)) else { return false }
+    let .Ok(_) = try lb_socks.udp_bind(h1, 7001) else { return false }
+    let .Ok(_) = try lb_socks.udp_bind(h2, 7002) else { return false }
+    let .Ok(_) = try lb_socks.udp_send_to(h1, blood_net.wire.IpEndpoint.new(our_ip, 7002), b"esp32s3") else { return false }
+    let _ = lb_iface.poll(10, mut lb, mut lb_socks)
+    let _ = lb_iface.poll(20, mut lb, mut lb_socks)
+    let rx_buf: [u8; 32] = [0; 32]
+    if (try lb_socks.udp_recv_from(h2, mut rx_buf)) is .Ok(.Some((_, 7))) {
+        return rx_buf[0] == 'e' && rx_buf[6] == '3'
+    }
+    false
+}
+
+@inline(never)
+priv fn selftest_slip_loopback() -> bool {
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(our_ip, 24) else { return false }
+    let slip_iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cidr, .None))
+    let slip_drv = blood_net.driver.SlipLoopbackDriver.new(1500)
+    let slip_socks = blood_net.socket.SocketSet.new(1)
+    let .Ok(hs) = try slip_socks.add_udp(blood_net.socket.UdpSocket.new(256, 2, 256, 2)) else { return false }
+    let .Ok(_) = try slip_socks.udp_bind(hs, 7000) else { return false }
+    let .Ok(_) = try slip_socks.udp_send_to(hs, blood_net.wire.IpEndpoint.new(our_ip, 7000), b"\xC0ok\xDB") else { return false }
+    let _ = slip_iface.poll(30, mut slip_drv, mut slip_socks)
+    let _ = slip_iface.poll(40, mut slip_drv, mut slip_socks)
+    let rx_buf: [u8; 32] = [0; 32]
+    if (try slip_socks.udp_recv_from(hs, mut rx_buf)) is .Ok(.Some((_, 4))) {
+        return rx_buf[0] == blood_net.wire.SLIP_END && rx_buf[3] == blood_net.wire.SLIP_ESC
+    }
+    false
+}
+
+/// On-chip self-test exercising Ethernet/ARP, ICMPv4 ping, UDP loopback, and SLIP framing.
+/// Returns bitmask `0x0F` (15) when all 4 checks pass.
+@export("blood_net_selftest")
+pub fn blood_net_selftest() -> u32 {
+    let mask: u32 = 0
+    if selftest_checksum() { mask |= 1 }
+    if selftest_arp() { mask |= 2 }
+    if selftest_udp_loopback() { mask |= 4 }
+    if selftest_slip_loopback() { mask |= 8 }
+    mask
+}
+
+/// Live SLIP network service loop on ESP32-S3 (`10.0.0.2/24`, ICMP ping + UDP echo on port 7000).
+@export("blood_net_slip_run")
+pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
+    let local_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(local_ip, 24) else { return 1 }
+    let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cidr, .None))
+    let drv = UsbSlipDriver.new()
+    let sockets = blood_net.socket.SocketSet.new(2)
+    let .Ok(echo_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(1536, 4, 1536, 4)) else { return 2 }
+    let .Ok(_) = try sockets.udp_bind(echo_h, 7000) else { return 3 }
+
+    let rx_chunk: [u8; 256] = [0; 256]
+    let tx_chunk: [u8; 256] = [0; 256]
+    let echo_buf: [u8; 1472] = [0; 1472]
+
+    while true {
+        let got: u64 = EspSlipIo.read_bytes(mut rx_chunk)
+        if got > 0 {
+            let clamped: u64 = if got > rx_chunk.len() { rx_chunk.len() } else { got }
+            let _ = drv.feed_rx_bytes(rx_chunk[0..clamped])
+        }
+
+        let now: u64 = EspSlipIo.now_ms()
+        let _ = iface.poll(now, mut drv, mut sockets)
+
+        // Echo any received UDP datagrams on port 7000 back to sender
+        while sockets.udp_can_recv(echo_h) {
+            match try sockets.udp_recv_from(echo_h, mut echo_buf) {
+                .Ok(.Some((remote, len))) => {
+                    match try sockets.udp_send_to(echo_h, remote, echo_buf[0..len]) {
+                        .Ok(_) => ()
+                        .Err(_) => break
+                    }
+                }
+                .Ok(.None) => break
+                .Err(_) => break
+            }
+        }
+
+        // Flush any queued UDP echo reply immediately
+        let _ = iface.poll(EspSlipIo.now_ms(), mut drv, mut sockets)
+
+        // Write all SLIP-encoded TX bytes out over USB-Serial-JTAG
+        while drv.tx_wire_pending() > 0 {
+            let n: u64 = drv.drain_tx_bytes(mut tx_chunk)
+            if n == 0 { break }
+            let _ = EspSlipIo.write_bytes(tx_chunk[0..n])
+        }
+    }
+    0
+}

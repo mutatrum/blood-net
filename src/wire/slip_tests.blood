@@ -1,0 +1,55 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_slip_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let pkt: [u8; 6] = [0x45, SLIP_END, 0x00, SLIP_ESC, SLIP_ESC_END, 0x99]
+    let enc_len: u64 = slip_encoded_len(pkt)
+    assert enc_len == 10
+
+    let wire_buf: [u8; 16] = [0; 16]
+    let written: u64 = slip_encode(pkt, mut wire_buf)?
+    assert written == enc_len
+    assert wire_buf[0] == SLIP_END
+    assert wire_buf[written - 1] == SLIP_END
+
+    let out: [u8; 16] = [0; 16]
+    let decoded_len: u64 = slip_decode(wire_buf[0..written], mut out)?
+    assert decoded_len == pkt.len()
+    for i in 0u64..pkt.len() {
+        assert out[i] == pkt[i]
+    }
+
+    // Streaming decode across two back-to-back frames with extra END delimiters
+    let dec = SlipDecoder.new()
+    let stream_out: [u8; 16] = [0; 16]
+    let frames_seen: u64 = 0
+    for _pass in 0u64..2 {
+        for i in 0u64..written {
+            match dec.push_byte(wire_buf[i], mut stream_out) {
+                .Pending => ()
+                .Frame(n) => {
+                    assert n == pkt.len()
+                    assert stream_out[1] == SLIP_END && stream_out[3] == SLIP_ESC
+                    frames_seen += 1
+                }
+                .Error(_) => return false
+            }
+        }
+    }
+    assert frames_seen == 2
+    true
+}
+
+test "SLIP RFC 1055 encode, decode, and streaming decoder are zero-alloc" {
+    assert check_slip_roundtrip_zero_alloc()?
+}
+
+test "SLIP decoder rejects invalid escape sequences and overflow" {
+    let bad: [u8; 4] = [SLIP_END, SLIP_ESC, 0x42, SLIP_END]
+    let out: [u8; 8] = [0; 8]
+    assert (try slip_decode(bad, mut out)) is .Err(.InvalidEscape)
+
+    let big: [u8; 6] = [SLIP_END, 1, 2, 3, 4, SLIP_END]
+    let tiny: [u8; 2] = [0; 2]
+    assert (try slip_decode(big, mut tiny)) is .Err(.BufferTooSmall)
+}

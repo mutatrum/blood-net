@@ -1,0 +1,393 @@
+namespace blood_net.iface
+
+priv fn build_eth_arp_frame(
+    eth_dst: blood_net.wire.MacAddr,
+    eth_src: blood_net.wire.MacAddr,
+    pkt: blood_net.wire.ArpPacket,
+    mut out: [u8]
+) -> u64 fails { blood_net.wire.WireError } {
+    let e = blood_net.wire.emit_ethernet(
+        blood_net.wire.EthernetHeader { dst: eth_dst, src: eth_src, ether_type: .Arp },
+        mut out
+    )?
+    let a = blood_net.wire.emit_arp(pkt, mut out[e..e + blood_net.wire.ARP_PACKET_LEN])?
+    e + a
+}
+
+priv fn build_eth_icmp_echo(
+    eth_dst: blood_net.wire.MacAddr,
+    eth_src: blood_net.wire.MacAddr,
+    src_ip: blood_net.wire.Ipv4Addr,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    ident: u16,
+    seq: u16,
+    payload: [u8],
+    mut out: [u8]
+) -> u64 fails { blood_net.wire.WireError } {
+    let icmp_len: u64 = blood_net.wire.ICMPV4_HEADER_LEN + payload.len()
+    let total: u64 = blood_net.wire.ETHERNET_HEADER_LEN + blood_net.wire.IPV4_MIN_HEADER_LEN + icmp_len
+    let e = blood_net.wire.emit_ethernet(
+        blood_net.wire.EthernetHeader { dst: eth_dst, src: eth_src, ether_type: .Ipv4 },
+        mut out[0..blood_net.wire.ETHERNET_HEADER_LEN]
+    )?
+    let ip_hdr = blood_net.wire.Ipv4Header.new(src_ip, dst_ip, .Icmp, icmp_len.to_u16(), 42, 64)?
+    let ip_n = blood_net.wire.emit_ipv4(ip_hdr, mut out[e..e + blood_net.wire.IPV4_MIN_HEADER_LEN])?
+    let icmp_n = blood_net.wire.emit_icmpv4(
+        .EchoRequest { ident, seq },
+        payload,
+        mut out[e + ip_n..total]
+    )?
+    e + ip_n + icmp_n
+}
+
+priv fn build_ip_icmp_echo(
+    src_ip: blood_net.wire.Ipv4Addr,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    ident: u16,
+    seq: u16,
+    payload: [u8],
+    mut out: [u8]
+) -> u64 fails { blood_net.wire.WireError } {
+    let icmp_len: u64 = blood_net.wire.ICMPV4_HEADER_LEN + payload.len()
+    let total: u64 = blood_net.wire.IPV4_MIN_HEADER_LEN + icmp_len
+    let ip_hdr = blood_net.wire.Ipv4Header.new(src_ip, dst_ip, .Icmp, icmp_len.to_u16(), 7, 64)?
+    let ip_n = blood_net.wire.emit_ipv4(ip_hdr, mut out[0..blood_net.wire.IPV4_MIN_HEADER_LEN])?
+    let icmp_n = blood_net.wire.emit_icmpv4(.EchoRequest { ident, seq }, payload, mut out[ip_n..total])?
+    ip_n + icmp_n
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_arp_and_ping_zero_alloc(
+    mut iface: Interface,
+    mut drv: blood_net.driver.MockDriver,
+    mut sockets: blood_net.socket.SocketSet,
+    our_mac: blood_net.wire.MacAddr,
+    our_ip: blood_net.wire.Ipv4Addr,
+    peer_mac: blood_net.wire.MacAddr,
+    peer_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { blood_net.wire.WireError } {
+    let frame: [u8; 128] = [0; 128]
+    let tx_out: [u8; 128] = [0; 128]
+
+    // 1. Inject ARP request for our IP -> expect ARP reply + peer cached
+    let arp_req = blood_net.wire.ArpPacket {
+        operation: .Request,
+        src_mac: peer_mac,
+        src_ip: peer_ip,
+        dst_mac: blood_net.wire.MacAddr.zero(),
+        dst_ip: our_ip,
+    }
+    let req_len: u64 = build_eth_arp_frame(blood_net.wire.MacAddr.broadcast(), peer_mac, arp_req, mut frame)?
+    assert req_len == ARP_ETH_FRAME_LEN
+    assert drv.inject_rx(frame[0..req_len])
+
+    let r1 = iface.poll(100, mut drv, mut sockets)
+    assert r1.rx_frames == 1 && r1.tx_frames == 1
+    assert iface.arp_lookup(peer_ip, 100) == .Some(peer_mac)
+
+    let .Some(reply_len) = drv.pop_tx(mut tx_out) else { return false }
+    assert reply_len == ARP_ETH_FRAME_LEN
+    let eth_rep = blood_net.wire.parse_ethernet(tx_out[0..reply_len])?
+    assert eth_rep.dst == peer_mac && eth_rep.src == our_mac && eth_rep.ether_type == blood_net.wire.EtherType.Arp
+    let arp_rep = blood_net.wire.parse_arp(tx_out[blood_net.wire.ETHERNET_HEADER_LEN..reply_len])?
+    assert arp_rep.operation == blood_net.wire.ArpOperation.Reply
+    assert arp_rep.src_mac == our_mac && arp_rep.src_ip == our_ip
+    assert arp_rep.dst_mac == peer_mac && arp_rep.dst_ip == peer_ip
+
+    // 2. Inject ICMPv4 Echo Request (ping) -> expect Echo Reply with identical ident/seq/payload
+    let ping_len: u64 = build_eth_icmp_echo(our_mac, peer_mac, peer_ip, our_ip, 0x1337, 9, b"hello-ping", mut frame)?
+    assert drv.inject_rx(frame[0..ping_len])
+
+    let r2 = iface.poll(200, mut drv, mut sockets)
+    assert r2.rx_frames == 1 && r2.tx_frames == 1
+
+    let .Some(pong_len) = drv.pop_tx(mut tx_out) else { return false }
+    assert pong_len == ping_len
+    let pong_eth = blood_net.wire.parse_ethernet(tx_out[0..pong_len])?
+    assert pong_eth.dst == peer_mac && pong_eth.src == our_mac
+    let pong_ip = blood_net.wire.parse_ipv4(tx_out[14..pong_len])?
+    assert pong_ip.src == our_ip && pong_ip.dst == peer_ip && pong_ip.proto == blood_net.wire.IpProto.Icmp
+    let pong_icmp = blood_net.wire.parse_icmpv4(tx_out[34..pong_len])?
+    assert pong_icmp == blood_net.wire.Icmpv4Message.EchoReply { ident: 0x1337, seq: 9 }
+    assert tx_out[42] == 'h' && tx_out[51] == 'g'
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_udp_arp_resolution_zero_alloc(
+    mut iface: Interface,
+    mut drv: blood_net.driver.MockDriver,
+    mut sockets: blood_net.socket.SocketSet,
+    sock_h: blood_net.socket.SocketHandle,
+    our_mac: blood_net.wire.MacAddr,
+    our_ip: blood_net.wire.Ipv4Addr,
+    peer_mac: blood_net.wire.MacAddr,
+    peer_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { blood_net.wire.WireError, blood_net.socket.SocketError } {
+    let remote = blood_net.wire.IpEndpoint.new(peer_ip, 5000)
+    sockets.udp_send_to(sock_h, remote, b"blood-net!")?
+
+    // First poll: peer MAC unknown -> emits ARP Request, keeps UDP datagram queued
+    let r1 = iface.poll(1_000, mut drv, mut sockets)
+    assert r1.tx_frames == 1 && !r1.socket_changed
+
+    let tx_out: [u8; 128] = [0; 128]
+    let .Some(arp_len) = drv.pop_tx(mut tx_out) else { return false }
+    assert arp_len == ARP_ETH_FRAME_LEN
+    let arp_req = blood_net.wire.parse_arp(tx_out[14..arp_len])?
+    assert arp_req.operation == blood_net.wire.ArpOperation.Request && arp_req.dst_ip == peer_ip
+
+    // Inject ARP Reply from peer
+    let arp_rep_pkt = blood_net.wire.ArpPacket {
+        operation: .Reply,
+        src_mac: peer_mac,
+        src_ip: peer_ip,
+        dst_mac: our_mac,
+        dst_ip: our_ip,
+    }
+    let rx_frame: [u8; 64] = [0; 64]
+    let rep_len: u64 = build_eth_arp_frame(our_mac, peer_mac, arp_rep_pkt, mut rx_frame)?
+    assert drv.inject_rx(rx_frame[0..rep_len])
+
+    // Second poll: ingests ARP Reply and immediately transmits the queued UDP datagram!
+    let r2 = iface.poll(1_050, mut drv, mut sockets)
+    assert r2.rx_frames == 1 && r2.tx_frames == 1 && r2.socket_changed
+
+    let .Some(udp_frame_len) = drv.pop_tx(mut tx_out) else { return false }
+    assert udp_frame_len == 14 + 20 + 8 + 10
+    let eth = blood_net.wire.parse_ethernet(tx_out[0..udp_frame_len])?
+    assert eth.dst == peer_mac && eth.src == our_mac
+    let ip = blood_net.wire.parse_ipv4(tx_out[14..udp_frame_len])?
+    assert ip.src == our_ip && ip.dst == peer_ip && ip.proto == blood_net.wire.IpProto.Udp
+    let udp = blood_net.wire.parse_udp(ip.src, ip.dst, tx_out[34..udp_frame_len])?
+    assert udp.src_port == 4000 && udp.dst_port == 5000 && udp.payload_len() == 10
+    assert tx_out[42] == 'b' && tx_out[51] == '!'
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_loopback_udp_roundtrip_zero_alloc(
+    mut iface: Interface,
+    mut drv: blood_net.driver.LoopbackDriver,
+    mut sockets: blood_net.socket.SocketSet,
+    sock_a: blood_net.socket.SocketHandle,
+    sock_b: blood_net.socket.SocketHandle,
+    our_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { blood_net.socket.SocketError } {
+    let ep_b = blood_net.wire.IpEndpoint.new(our_ip, 7002)
+    sockets.udp_send_to(sock_a, ep_b, b"echo-me")?
+
+    // Poll 1: TX from sock_a enters loopback RX ring
+    let r1 = iface.poll(10, mut drv, mut sockets)
+    assert r1.tx_frames == 1 && r1.socket_changed
+
+    // Poll 2: RX from loopback delivers to sock_b
+    let r2 = iface.poll(20, mut drv, mut sockets)
+    assert r2.rx_frames == 1 && r2.socket_changed
+
+    let buf: [u8; 32] = [0; 32]
+    let .Some((from_ep, n)) = sockets.udp_recv_from(sock_b, mut buf)? else { return false }
+    assert from_ep == blood_net.wire.IpEndpoint.new(our_ip, 7001)
+    assert n == 7 && buf[0] == 'e' && buf[6] == 'e'
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_slip_ping_and_udp_zero_alloc(
+    mut iface: Interface,
+    mut drv: blood_net.driver.SlipLoopbackDriver,
+    mut sockets: blood_net.socket.SocketSet,
+    sock_h: blood_net.socket.SocketHandle,
+    our_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { blood_net.wire.WireError, blood_net.socket.SocketError } {
+    // 1. Send UDP packet to ourselves over RFC 1055 SLIP (Medium.Ip, no Ethernet/ARP!)
+    let self_ep = blood_net.wire.IpEndpoint.new(our_ip, 9000)
+    sockets.udp_send_to(sock_h, self_ep, b"\xC0slip\xDBok")?
+
+    let r1 = iface.poll(100, mut drv, mut sockets)
+    assert r1.tx_frames == 1 && r1.socket_changed
+    let r2 = iface.poll(110, mut drv, mut sockets)
+    assert r2.rx_frames == 1 && r2.socket_changed
+
+    let rx_buf: [u8; 32] = [0; 32]
+    let .Some((_, n)) = sockets.udp_recv_from(sock_h, mut rx_buf)? else { return false }
+    assert n == 8
+    assert rx_buf[0] == blood_net.wire.SLIP_END && rx_buf[5] == blood_net.wire.SLIP_ESC && rx_buf[7] == 'k'
+
+    // 2. Feed a SLIP-encoded ICMPv4 Echo Request directly into wire bytes and verify Echo Reply
+    let raw_ping: [u8; 64] = [0; 64]
+    let peer_ip = blood_net.wire.Ipv4Addr.new(10, 1, 0, 1)
+    let ping_len: u64 = build_ip_icmp_echo(peer_ip, our_ip, 77, 3, b"slip", mut raw_ping)?
+    let slip_wire: [u8; 128] = [0; 128]
+    let wire_len: u64 = blood_net.wire.slip_encode(raw_ping[0..ping_len], mut slip_wire)?
+    assert wire_len > ping_len
+    let wire_before: u64 = drv.wire_bytes_sent()
+    assert drv.feed_wire_bytes(slip_wire[0..wire_len]) == 1
+
+    let r3 = iface.poll(120, mut drv, mut sockets)
+    // Echo Request is consumed (rx=1), Echo Reply is SLIP-encoded & transmitted (tx=1),
+    // and the looped-back Echo Reply is drained in the same burst (rx=2).
+    assert r3.rx_frames == 2 && r3.tx_frames == 1
+    assert drv.wire_bytes_sent() > wire_before
+    true
+}
+
+test "Interface ARP reply and ICMP ping roundtrip run with zero heap allocations" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x10)
+    let peer_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x20)
+    let our_ip = blood_net.wire.Ipv4Addr.new(192, 168, 10, 10)
+    let peer_ip = blood_net.wire.Ipv4Addr.new(192, 168, 10, 20)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ethernet(our_mac, cidr, .None))
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(2)
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_arp_and_ping_zero_alloc(mut iface, mut drv, mut sockets, our_mac, our_ip, peer_mac, peer_ip)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "Interface resolves ARP on UDP TX miss and transmits once ARP Reply arrives" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x11)
+    let peer_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x22)
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 10)
+    let peer_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 20)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ethernet(our_mac, cidr, .None))
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(2)
+    let sock_h = sockets.add_udp(blood_net.socket.UdpSocket.new(256, 4, 256, 4))?
+    sockets.udp_bind(sock_h, 4000)?
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_udp_arp_resolution_zero_alloc(mut iface, mut drv, mut sockets, sock_h, our_mac, our_ip, peer_mac, peer_ip)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "Interface routes off-subnet UDP via gateway MAC and handles TX backpressure cleanly" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x31)
+    let gw_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01)
+    let our_ip = blood_net.wire.Ipv4Addr.new(192, 168, 1, 50)
+    let gw_ip = blood_net.wire.Ipv4Addr.new(192, 168, 1, 1)
+    let remote_ip = blood_net.wire.Ipv4Addr.new(8, 8, 8, 8)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ethernet(our_mac, cidr, .Some(gw_ip)))
+    iface.arp_insert(gw_ip, gw_mac, 100)
+
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(1)
+    let sock_h = sockets.add_udp(blood_net.socket.UdpSocket.new(256, 2, 256, 2))?
+    sockets.udp_bind(sock_h, 12345)?
+    sockets.udp_send_to(sock_h, blood_net.wire.IpEndpoint.new(remote_ip, 53), b"dns?")?
+
+    // Block TX: datagram stays queued
+    drv.set_tx_blocked(true)
+    let blocked_res = iface.poll(150, mut drv, mut sockets)
+    assert blocked_res.tx_frames == 0 && !blocked_res.socket_changed
+
+    // Unblock TX: frame goes to gateway MAC with destination IP 8.8.8.8
+    drv.set_tx_blocked(false)
+    let sent_res = iface.poll(160, mut drv, mut sockets)
+    assert sent_res.tx_frames == 1 && sent_res.socket_changed
+
+    let tx_out: [u8; 128] = [0; 128]
+    let .Some(n) = drv.pop_tx(mut tx_out) else { assert false; return }
+    let eth = blood_net.wire.parse_ethernet(tx_out[0..n])?
+    assert eth.dst == gw_mac
+    let ip = blood_net.wire.parse_ipv4(tx_out[14..n])?
+    assert ip.dst == remote_ip && ip.src == our_ip
+}
+
+test "Interface UDP loopback roundtrip via LoopbackDriver is zero-alloc" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x41)
+    let our_ip = blood_net.wire.Ipv4Addr.new(192, 168, 5, 5)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ethernet(our_mac, cidr, .None))
+    let drv = blood_net.driver.LoopbackDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(2)
+    let a = sockets.add_udp(blood_net.socket.UdpSocket.new(256, 4, 256, 4))?
+    let b = sockets.add_udp(blood_net.socket.UdpSocket.new(256, 4, 256, 4))?
+    sockets.udp_bind(a, 7001)?
+    sockets.udp_bind(b, 7002)?
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_loopback_udp_roundtrip_zero_alloc(mut iface, mut drv, mut sockets, a, b, our_ip)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "Interface over SlipLoopbackDriver (Medium.Ip) handles UDP and ICMP with zero allocs" {
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 1, 0, 2)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ip(cidr, .None))
+    let drv = blood_net.driver.SlipLoopbackDriver.new(1500)
+    let sockets = blood_net.socket.SocketSet.new(1)
+    let h = sockets.add_udp(blood_net.socket.UdpSocket.new(256, 4, 256, 4))?
+    sockets.udp_bind(h, 9000)?
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_slip_ping_and_udp_zero_alloc(mut iface, mut drv, mut sockets, h, our_ip)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "Interface drops malformed, wrong-MAC, wrong-IP, and fragmented frames safely" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x51)
+    let other_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x52)
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 2, 0, 2)
+    let other_ip = blood_net.wire.Ipv4Addr.new(10, 2, 0, 99)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ethernet(our_mac, cidr, .None))
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(1)
+
+    // 1. Truncated garbage frame
+    assert drv.inject_rx(b"\x01\x02\x03")
+    // 2. Ping addressed to wrong MAC
+    let buf: [u8; 64] = [0; 64]
+    let n1 = build_eth_icmp_echo(other_mac, other_mac, other_ip, our_ip, 1, 1, b"x", mut buf)?
+    assert drv.inject_rx(buf[0..n1])
+    // 3. Ping addressed to our MAC but wrong IP
+    let n2 = build_eth_icmp_echo(our_mac, other_mac, other_ip, other_ip, 1, 2, b"x", mut buf)?
+    assert drv.inject_rx(buf[0..n2])
+
+    let res = iface.poll(500, mut drv, mut sockets)
+    assert res.rx_frames == 3 && res.tx_frames == 0 && !res.socket_changed
+}
+
+test "Interface on Medium.Ip (MockDriver.ip) skips Ethernet and ARP framing" {
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 9, 0, 2)
+    let peer_ip = blood_net.wire.Ipv4Addr.new(10, 9, 0, 1)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = Interface.new(InterfaceConfig.ip(cidr, .None))
+    let drv = blood_net.driver.MockDriver.ip(1500)
+    let sockets = blood_net.socket.SocketSet.new(1)
+    let h = sockets.add_udp(blood_net.socket.UdpSocket.new(256, 2, 256, 2))?
+    sockets.udp_bind(h, 6000)?
+
+    // Inject raw IPv4 ICMP Echo Request (no Ethernet header)
+    let raw_ping: [u8; 64] = [0; 64]
+    let ping_len: u64 = build_ip_icmp_echo(peer_ip, our_ip, 0x55AA, 4, b"ip-only", mut raw_ping)?
+    assert drv.inject_rx(raw_ping[0..ping_len])
+
+    // Queue UDP datagram to peer_ip with empty ARP cache (must transmit immediately without ARP!)
+    sockets.udp_send_to(h, blood_net.wire.IpEndpoint.new(peer_ip, 6001), b"raw-udp")?
+
+    let r = iface.poll(100, mut drv, mut sockets)
+    assert r.rx_frames == 1 && r.tx_frames == 2 && r.socket_changed
+
+    // TX 1: raw IPv4 ICMP Echo Reply
+    let out: [u8; 128] = [0; 128]
+    let .Some(n1) = drv.pop_tx(mut out) else { assert false; return }
+    assert n1 == ping_len
+    let ip1 = blood_net.wire.parse_ipv4(out[0..n1])?
+    assert ip1.src == our_ip && ip1.dst == peer_ip && ip1.proto == blood_net.wire.IpProto.Icmp
+    let icmp1 = blood_net.wire.parse_icmpv4(out[20..n1])?
+    assert icmp1 == blood_net.wire.Icmpv4Message.EchoReply { ident: 0x55AA, seq: 4 }
+
+    // TX 2: raw IPv4 UDP datagram (no ARP request emitted)
+    let .Some(n2) = drv.pop_tx(mut out) else { assert false; return }
+    assert n2 == 20 + 8 + 7
+    let ip2 = blood_net.wire.parse_ipv4(out[0..n2])?
+    assert ip2.src == our_ip && ip2.dst == peer_ip && ip2.proto == blood_net.wire.IpProto.Udp
+    let udp2 = blood_net.wire.parse_udp(ip2.src, ip2.dst, out[20..n2])?
+    assert udp2.src_port == 6000 && udp2.dst_port == 6001 && udp2.payload_len() == 7
+}

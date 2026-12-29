@@ -1,0 +1,115 @@
+/// Transport-agnostic network driver trait and linear RX/TX tokens (`blood_net.driver`).
+namespace blood_net.driver
+
+pub const DEFAULT_IP_MTU: u64 = 1500
+pub const MAX_ETH_FRAME_LEN: u64 = 1514
+pub const FRAME_SLOT_LEN: u64 = 1536
+
+/// Physical/link framing medium exposed by a `NetDriver`.
+@derive(Copy, Eq, Show)
+pub enum Medium {
+    Ethernet
+    Ip
+}
+
+/// Link carrier state reported by a `NetDriver`.
+@derive(Copy, Eq, Show)
+pub enum LinkState {
+    Down
+    Up
+}
+
+/// Static transport capabilities of a `NetDriver`.
+@derive(Copy, Eq, Show)
+pub struct Capabilities {
+    pub medium: Medium
+    pub max_transmission_unit: u64
+    pub mac_addr: Option<blood_net.wire.MacAddr> = .None
+    pub max_burst_size: Option<u64> = .None
+}
+
+/// Linear token representing a leased RX frame slot from a `NetDriver`.
+/// Must be consumed via `NetDriver.rx_release` (compile-time leak prevention).
+pub linear struct RxToken {
+    priv slot: u64
+    priv len: u64
+}
+
+pub fn RxToken.new(slot: u64, len: u64) -> RxToken {
+    RxToken { slot, len }
+}
+
+pub fn RxToken.slot(tok: RxToken) -> u64 {
+    tok.slot
+}
+
+pub fn RxToken.len(tok: RxToken) -> u64 {
+    tok.len
+}
+
+pub fn RxToken.into_parts(move tok: RxToken) -> (u64, u64) {
+    let RxToken { slot, len } = tok
+    (slot, len)
+}
+
+/// Linear token representing a reserved TX buffer slot on a `NetDriver`.
+/// Must be consumed via `NetDriver.tx_consume` or aborted via `NetDriver.tx_cancel`.
+pub linear struct TxToken {
+    priv slot: u64
+    priv cap: u64
+}
+
+pub fn TxToken.new(slot: u64, cap: u64) -> TxToken {
+    TxToken { slot, cap }
+}
+
+pub fn TxToken.slot(tok: TxToken) -> u64 {
+    tok.slot
+}
+
+pub fn TxToken.cap(tok: TxToken) -> u64 {
+    tok.cap
+}
+
+pub fn TxToken.into_parts(move tok: TxToken) -> (u64, u64) {
+    let TxToken { slot, cap } = tok
+    (slot, cap)
+}
+
+/// Minimal zero-allocation, transport-agnostic network device driver trait.
+///
+/// RX is zero-copy: `rx_bytes` borrows the driver's frame slot directly until `rx_release`.
+/// TX is zero-copy: `tx_consume` invokes `f` with a writable slice backed by the driver's TX slot.
+pub trait NetDriver {
+    fn capabilities(d: Self) -> Capabilities;
+    fn medium(d: Self) -> Medium;
+    fn mtu(d: Self) -> u64;
+    fn mac_addr(d: Self) -> Option<blood_net.wire.MacAddr>;
+    fn link_state(d: Self) -> LinkState;
+
+    /// Leases the next received frame, if one is ready.
+    fn rx_poll(mut d: Self) -> Option<RxToken>;
+
+    /// Borrows the received frame bytes for a leased `RxToken` with zero copies.
+    fn rx_bytes(d: Self, tok: RxToken) -> [u8] from { d };
+
+    /// Releases the leased RX slot back to the driver.
+    fn rx_release(mut d: Self, move tok: RxToken);
+
+    /// Reserves a TX buffer capable of holding at least `len` bytes.
+    fn tx_poll(mut d: Self, len: u64) -> Option<TxToken>;
+
+    /// Populates the reserved TX buffer in place via `f` (which returns bytes written) and transmits.
+    fn tx_consume(mut d: Self, move tok: TxToken, len: u64, f: (mut [u8]) -> u64) -> bool;
+
+    /// Aborts a reserved TX slot without transmitting.
+    fn tx_cancel(mut d: Self, move tok: TxToken);
+}
+
+/// Returns the maximum raw frame size on the wire for `caps`.
+pub fn max_frame_len(caps: Capabilities) -> u64 {
+    match caps.medium {
+        .Ethernet => caps.max_transmission_unit + blood_net.wire.ETHERNET_HEADER_LEN
+        .Ip => caps.max_transmission_unit
+    }
+}

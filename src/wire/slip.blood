@@ -1,0 +1,145 @@
+/// RFC 1055 SLIP (Serial Line IP) framing encoder and streaming decoder (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const SLIP_END: u8 = 0xC0
+pub const SLIP_ESC: u8 = 0xDB
+pub const SLIP_ESC_END: u8 = 0xDC
+pub const SLIP_ESC_ESC: u8 = 0xDD
+
+/// Computes the exact encoded SLIP byte length for `packet` (including leading and trailing `END`).
+pub fn slip_encoded_len(packet: [u8]) -> u64 {
+    let total: u64 = 2
+    for i in 0u64..packet.len() {
+        let b: u8 = packet[i]
+        if b == SLIP_END || b == SLIP_ESC {
+            total += 2
+        } else {
+            total += 1
+        }
+    }
+    total
+}
+
+/// Encodes `packet` into RFC 1055 SLIP framing with leading and trailing `END` delimiters.
+/// Returns the number of bytes written into `out`.
+pub fn slip_encode(packet: [u8], mut out: [u8]) -> u64 fails { WireError } {
+    let needed: u64 = slip_encoded_len(packet)
+    if out.len() < needed { fail .BufferTooSmall }
+    let pos: u64 = 0
+    out[pos] = SLIP_END
+    pos += 1
+    for i in 0u64..packet.len() {
+        let b: u8 = packet[i]
+        if b == SLIP_END {
+            out[pos] = SLIP_ESC
+            out[pos + 1] = SLIP_ESC_END
+            pos += 2
+        } else if b == SLIP_ESC {
+            out[pos] = SLIP_ESC
+            out[pos + 1] = SLIP_ESC_ESC
+            pos += 2
+        } else {
+            out[pos] = b
+            pos += 1
+        }
+    }
+    out[pos] = SLIP_END
+    pos + 1
+}
+
+/// Outcome of feeding one byte into `SlipDecoder`.
+@derive(Copy, Eq, Show)
+pub enum SlipEvent {
+    Pending
+    Frame(u64)
+    Error(WireError)
+}
+
+/// Zero-allocation streaming RFC 1055 SLIP decoder for byte-oriented links (UART, pipes).
+@derive(Copy, Eq, Show)
+pub struct SlipDecoder {
+    priv escaped: bool
+    priv overflow: bool
+    priv len: u64
+}
+
+pub fn SlipDecoder.new() -> SlipDecoder {
+    SlipDecoder { escaped: false, overflow: false, len: 0 }
+}
+
+pub fn SlipDecoder.reset(mut dec: SlipDecoder) {
+    dec.escaped = false
+    dec.overflow = false
+    dec.len = 0
+}
+
+pub fn SlipDecoder.buffered_len(dec: SlipDecoder) -> u64 {
+    dec.len
+}
+
+/// Feeds a single raw SLIP byte, appending decoded payload bytes into `out`.
+/// Empty frames (consecutive `END` bytes) are ignored per RFC 1055.
+pub fn SlipDecoder.push_byte(mut dec: SlipDecoder, b: u8, mut out: [u8]) -> SlipEvent {
+    if b == SLIP_END {
+        let frame_len: u64 = dec.len
+        let had_overflow: bool = dec.overflow
+        let was_escaped: bool = dec.escaped
+        dec.reset()
+        if had_overflow { return .Error(.BufferTooSmall) }
+        if was_escaped { return .Error(.InvalidEscape) }
+        if frame_len == 0 { return .Pending }
+        return .Frame(frame_len)
+    }
+
+    if dec.overflow {
+        return .Pending
+    }
+
+    if dec.escaped {
+        dec.escaped = false
+        let decoded: u8 = if b == SLIP_ESC_END {
+            SLIP_END
+        } else if b == SLIP_ESC_ESC {
+            SLIP_ESC
+        } else {
+            dec.reset()
+            return .Error(.InvalidEscape)
+        }
+        if dec.len >= out.len() {
+            dec.overflow = true
+            return .Pending
+        }
+        out[dec.len] = decoded
+        dec.len += 1
+        return .Pending
+    }
+
+    if b == SLIP_ESC {
+        dec.escaped = true
+        return .Pending
+    }
+
+    if dec.len >= out.len() {
+        dec.overflow = true
+        return .Pending
+    }
+    out[dec.len] = b
+    dec.len += 1
+    .Pending
+}
+
+/// Decodes one complete SLIP frame from `frame` into `out`, returning the decoded packet length.
+pub fn slip_decode(frame: [u8], mut out: [u8]) -> u64 fails { WireError } {
+    let dec = SlipDecoder.new()
+    for i in 0u64..frame.len() {
+        match dec.push_byte(frame[i], mut out) {
+            .Pending => ()
+            .Frame(n) => return n
+            .Error(err) => fail err
+        }
+    }
+    if dec.escaped { fail .InvalidEscape }
+    if dec.overflow { fail .BufferTooSmall }
+    if dec.len > 0 { return dec.len }
+    fail .Truncated
+}

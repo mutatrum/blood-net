@@ -1,0 +1,125 @@
+/// Fixed-ring UDP socket (`blood_net.socket`).
+namespace blood_net.socket
+
+/// A UDP socket backed by caller-sized RX and TX `PacketRing`s.
+pub struct UdpSocket {
+    priv local_port: u16
+    priv local_addr: Option<blood_net.wire.Ipv4Addr>
+    priv rx: PacketRing
+    priv tx: PacketRing
+}
+
+/// Creates an unbound UDP socket with caller-specified RX/TX byte and packet capacities.
+pub fn UdpSocket.new(rx_bytes: u64, rx_packets: u64, tx_bytes: u64, tx_packets: u64) -> UdpSocket {
+    UdpSocket {
+        local_port: 0,
+        local_addr: .None,
+        rx: PacketRing.new(rx_bytes, rx_packets),
+        tx: PacketRing.new(tx_bytes, tx_packets),
+    }
+}
+
+/// Creates an unbound UDP socket from caller-constructed RX and TX `PacketRing`s.
+pub fn UdpSocket.from_rings(move rx: PacketRing, move tx: PacketRing) -> UdpSocket {
+    UdpSocket {
+        local_port: 0,
+        local_addr: .None,
+        rx,
+        tx,
+    }
+}
+
+/// Binds this socket to `port` on any local IPv4 address assigned to the interface.
+pub fn UdpSocket.bind(mut s: UdpSocket, port: u16) fails { SocketError } {
+    if port == 0 { fail .InvalidPort }
+    if s.local_port != 0 { fail .AlreadyBound }
+    s.local_port = port
+    s.local_addr = .None
+}
+
+/// Binds this socket to a specific local IPv4 endpoint (`addr` + `port`).
+pub fn UdpSocket.bind_addr(mut s: UdpSocket, endpoint: blood_net.wire.IpEndpoint) fails { SocketError } {
+    if endpoint.port == 0 { fail .InvalidPort }
+    if s.local_port != 0 { fail .AlreadyBound }
+    s.local_port = endpoint.port
+    s.local_addr = if endpoint.addr.is_unspecified() { .None } else { .Some(endpoint.addr) }
+}
+
+/// Closes this socket, unbinding its port and clearing queued RX/TX packets.
+pub fn UdpSocket.close(mut s: UdpSocket) {
+    s.local_port = 0
+    s.local_addr = .None
+    s.rx.clear()
+    s.tx.clear()
+}
+
+pub fn UdpSocket.is_open(s: UdpSocket) -> bool {
+    s.local_port != 0
+}
+
+pub fn UdpSocket.local_port(s: UdpSocket) -> u16 {
+    s.local_port
+}
+
+pub fn UdpSocket.local_addr(s: UdpSocket) -> Option<blood_net.wire.Ipv4Addr> {
+    s.local_addr
+}
+
+/// Returns true iff an incoming datagram for `(dst_ip, dst_port)` matches this socket's binding.
+pub fn UdpSocket.matches_dst(s: UdpSocket, dst_ip: blood_net.wire.Ipv4Addr, dst_port: u16) -> bool {
+    if s.local_port == 0 || s.local_port != dst_port {
+        return false
+    }
+    match s.local_addr {
+        .None => true
+        .Some(bound_ip) => bound_ip == dst_ip || dst_ip.is_broadcast()
+    }
+}
+
+pub fn UdpSocket.can_recv(s: UdpSocket) -> bool {
+    !s.rx.is_empty()
+}
+
+pub fn UdpSocket.can_send(s: UdpSocket, payload_len: u64) -> bool {
+    s.local_port != 0 && s.tx.can_push(payload_len)
+}
+
+pub fn UdpSocket.rx_queued_packets(s: UdpSocket) -> u64 {
+    s.rx.packet_count()
+}
+
+pub fn UdpSocket.tx_queued_packets(s: UdpSocket) -> u64 {
+    s.tx.packet_count()
+}
+
+/// Queues a UDP datagram for transmission to `remote`. Zero allocations.
+pub fn UdpSocket.send_to(mut s: UdpSocket, remote: blood_net.wire.IpEndpoint, payload: [u8]) fails { SocketError } {
+    if s.local_port == 0 { fail .NotBound }
+    if remote.port == 0 { fail .InvalidPort }
+    if !s.tx.push(remote, payload) { fail .BufferFull }
+}
+
+/// Receives the next queued UDP datagram into `dst`. Zero allocations.
+pub fn UdpSocket.recv_from(mut s: UdpSocket, mut dst: [u8]) -> Option<(blood_net.wire.IpEndpoint, u64)> fails { SocketError } {
+    s.rx.pop_into(mut dst)?
+}
+
+/// Delivers an inbound datagram from `Interface.poll` into this socket's RX ring.
+pub fn UdpSocket.deliver_rx(mut s: UdpSocket, remote: blood_net.wire.IpEndpoint, payload: [u8]) -> bool {
+    s.rx.push(remote, payload)
+}
+
+/// Peeks the next outbound datagram metadata for `Interface.poll`.
+pub fn UdpSocket.peek_tx_meta(s: UdpSocket) -> Option<PacketMeta> {
+    s.tx.peek_meta()
+}
+
+/// Copies the next outbound datagram payload into `dst` without dequeuing it.
+pub fn UdpSocket.peek_tx_into(s: UdpSocket, mut dst: [u8]) -> Option<(blood_net.wire.IpEndpoint, u64)> fails { SocketError } {
+    s.tx.peek_into(mut dst)?
+}
+
+/// Removes the oldest outbound datagram once transmitted by `Interface.poll`.
+pub fn UdpSocket.drop_tx_front(mut s: UdpSocket) -> bool {
+    s.tx.drop_front()
+}

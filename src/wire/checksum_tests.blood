@@ -1,0 +1,41 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_rfc1071_zero_alloc() -> bool {
+    // RFC 1071 Section 3 example: 00 01 f2 03 f4 f5 f6 f7 -> sum 0xddf2, checksum ~0xddf2 = 0x220d
+    let sample: [u8; 8] = [0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7]
+    assert internet_checksum(sample) == 0x220Du16
+
+    // Odd-length buffer
+    let odd: [u8; 5] = [0x01, 0x02, 0x03, 0x04, 0x05]
+    let c: u16 = internet_checksum(odd)
+    let with_csum: [u8; 7] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x00, 0x00]
+    // Verify manual fold matches
+    let expected_sum: u32 = 0x0102u32 + 0x0304u32 + 0x0500u32
+    assert c == checksum_fold(expected_sum)
+    let _ = with_csum
+
+    // Real RFC 1071 / standard 20-byte IPv4 header
+    let hdr: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x73,
+        0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0xB8, 0x61,
+        0xC0, 0xA8, 0x00, 0x01,
+        0xC0, 0xA8, 0x00, 0xC7,
+    ]
+    assert verify_checksum(hdr)
+
+    let hdr_zero_csum: [u8; 20] = [
+        0x45, 0x00, 0x00, 0x73,
+        0x00, 0x00, 0x40, 0x00,
+        0x40, 0x11, 0x00, 0x00,
+        0xC0, 0xA8, 0x00, 0x01,
+        0xC0, 0xA8, 0x00, 0xC7,
+    ]
+    assert internet_checksum(hdr_zero_csum) == 0xB861u16
+    true
+}
+
+test "RFC 1071 internet checksum vectors and zero-alloc" {
+    assert check_rfc1071_zero_alloc()
+}

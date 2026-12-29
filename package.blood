@@ -1,0 +1,8 @@
+/// `blood_net`: standalone, zero-allocation, transport-agnostic L2/L3/L4 TCP/IP stack in pure Blood.
+Package {
+    name: "blood_net"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+}

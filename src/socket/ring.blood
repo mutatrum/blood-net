@@ -1,0 +1,184 @@
+/// Fixed-capacity, non-reallocating packet ring buffer (`blood_net.socket`).
+namespace blood_net.socket
+
+/// Errors returned by socket and socket-table operations.
+@derive(Copy, Eq, Show)
+pub enum SocketError {
+    AlreadyBound
+    NotBound
+    InvalidPort
+    BufferFull
+    BufferTooSmall
+    SocketTableFull
+    InvalidHandle
+}
+
+/// Metadata for a single queued datagram inside a `PacketRing`.
+@derive(Copy, Eq, Show)
+pub struct PacketMeta {
+    pub remote: blood_net.wire.IpEndpoint
+    pub offset: u64
+    pub len: u64
+}
+
+pub fn PacketMeta.empty() -> PacketMeta {
+    PacketMeta {
+        remote: blood_net.wire.IpEndpoint.new(blood_net.wire.Ipv4Addr.unspecified(), 0),
+        offset: 0,
+        len: 0,
+    }
+}
+
+/// Caller-sized, wrap-around packet + byte ring buffer.
+///
+/// Storage is allocated once at construction (or provided by the caller via `from_storage`).
+/// All runtime operations (`can_push`, `push`, `peek_meta`, `peek_into`, `pop_into`, `clear`)
+/// perform zero heap allocations.
+pub struct PacketRing {
+    priv data: Vec<u8>
+    priv meta: Vec<PacketMeta>
+    priv meta_head: u64
+    priv meta_count: u64
+    priv data_head: u64
+    priv data_tail: u64
+    priv data_used: u64
+}
+
+/// Creates a `PacketRing` backed by caller-owned pre-sized storage.
+pub fn PacketRing.from_storage(move data: Vec<u8>, move meta: Vec<PacketMeta>) -> PacketRing {
+    PacketRing {
+        data,
+        meta,
+        meta_head: 0,
+        meta_count: 0,
+        data_head: 0,
+        data_tail: 0,
+        data_used: 0,
+    }
+}
+
+/// Allocates a fixed-capacity `PacketRing` upfront for `byte_cap` payload bytes and `packet_cap` packets.
+pub fn PacketRing.new(byte_cap: u64, packet_cap: u64) -> PacketRing {
+    let data: Vec<u8> = Vec.with_capacity(byte_cap)
+    for _ in 0u64..byte_cap {
+        data.push(0)
+    }
+    let meta: Vec<PacketMeta> = Vec.with_capacity(packet_cap)
+    let empty = PacketMeta.empty()
+    for _ in 0u64..packet_cap {
+        meta.push(empty)
+    }
+    PacketRing.from_storage(move data, move meta)
+}
+
+pub fn PacketRing.byte_capacity(r: PacketRing) -> u64 {
+    r.data.len()
+}
+
+pub fn PacketRing.packet_capacity(r: PacketRing) -> u64 {
+    r.meta.len()
+}
+
+pub fn PacketRing.packet_count(r: PacketRing) -> u64 {
+    r.meta_count
+}
+
+pub fn PacketRing.bytes_used(r: PacketRing) -> u64 {
+    r.data_used
+}
+
+pub fn PacketRing.is_empty(r: PacketRing) -> bool {
+    r.meta_count == 0
+}
+
+pub fn PacketRing.clear(mut r: PacketRing) {
+    r.meta_head = 0
+    r.meta_count = 0
+    r.data_head = 0
+    r.data_tail = 0
+    r.data_used = 0
+}
+
+/// Returns true iff a datagram of `payload_len` bytes fits without allocation.
+pub fn PacketRing.can_push(r: PacketRing, payload_len: u64) -> bool {
+    let cap: u64 = r.data.len()
+    let mcap: u64 = r.meta.len()
+    r.meta_count < mcap && payload_len <= cap - r.data_used
+}
+
+/// Enqueues a datagram `(remote, payload)` into the ring without allocating.
+/// Returns `false` if either packet metadata slots or byte storage are insufficient.
+pub fn PacketRing.push(mut r: PacketRing, remote: blood_net.wire.IpEndpoint, payload: [u8]) -> bool {
+    let n: u64 = payload.len()
+    if !r.can_push(n) { return false }
+
+    let cap: u64 = r.data.len()
+    let mcap: u64 = r.meta.len()
+    let start: u64 = r.data_tail
+
+    if n > 0 {
+        let first: u64 = if cap - start < n { cap - start } else { n }
+        let dst_all: [u8] = r.data.view_of_mut()
+        let _ = std.slice.copy_bytes(mut dst_all[start..start + first], payload[0..first])
+        if first < n {
+            let rem: u64 = n - first
+            let _ = std.slice.copy_bytes(mut dst_all[0..rem], payload[first..n])
+        }
+        r.data_tail = (start + n) % cap
+        r.data_used += n
+    }
+
+    let meta_tail: u64 = (r.meta_head + r.meta_count) % mcap
+    r.meta[meta_tail] = PacketMeta { remote, offset: start, len: n }
+    r.meta_count += 1
+    true
+}
+
+/// Peeks the metadata of the oldest queued datagram without removing it.
+pub fn PacketRing.peek_meta(r: PacketRing) -> Option<PacketMeta> {
+    if r.meta_count == 0 { return .None }
+    .Some(r.meta[r.meta_head])
+}
+
+/// Copies the oldest queued datagram's payload into `dst` without removing it.
+pub fn PacketRing.peek_into(r: PacketRing, mut dst: [u8]) -> Option<(blood_net.wire.IpEndpoint, u64)> fails { SocketError } {
+    if r.meta_count == 0 { return .None }
+    let m: PacketMeta = r.meta[r.meta_head]
+    if dst.len() < m.len { fail .BufferTooSmall }
+
+    let cap: u64 = r.data.len()
+    if m.len > 0 {
+        let first: u64 = if cap - m.offset < m.len { cap - m.offset } else { m.len }
+        let src_all: [u8] = r.data.view_of()
+        let _ = std.slice.copy_bytes(mut dst[0..first], src_all[m.offset..m.offset + first])
+        if first < m.len {
+            let rem: u64 = m.len - first
+            let _ = std.slice.copy_bytes(mut dst[first..m.len], src_all[0..rem])
+        }
+    }
+    .Some((m.remote, m.len))
+}
+
+/// Removes the oldest queued datagram without copying its payload.
+pub fn PacketRing.drop_front(mut r: PacketRing) -> bool {
+    if r.meta_count == 0 { return false }
+    let m: PacketMeta = r.meta[r.meta_head]
+    let cap: u64 = r.data.len()
+    let mcap: u64 = r.meta.len()
+    if m.len > 0 && cap > 0 {
+        r.data_head = (m.offset + m.len) % cap
+        r.data_used -= m.len
+    }
+    r.meta_head = (r.meta_head + 1) % mcap
+    r.meta_count -= 1
+    true
+}
+
+/// Pops the oldest queued datagram into `dst`, returning `.Some((remote, len))`.
+/// Fails with `SocketError.BufferTooSmall` without removing the packet if `dst` is too small.
+pub fn PacketRing.pop_into(mut r: PacketRing, mut dst: [u8]) -> Option<(blood_net.wire.IpEndpoint, u64)> fails { SocketError } {
+    let peeked = r.peek_into(mut dst)?
+    let .Some(pair) = peeked else { return .None }
+    let _ = r.drop_front()
+    .Some(pair)
+}

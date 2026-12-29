@@ -1,0 +1,49 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_ipv4_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let src = Ipv4Addr.new(192, 168, 1, 10)
+    let dst = Ipv4Addr.new(192, 168, 1, 20)
+    let hdr = Ipv4Header.new(src, dst, .Udp, 12, 0x1234, 64)?
+    // Simulate trailing Ethernet padding (60 bytes total, IPv4 total_len = 32)
+    let buf: [u8; 60] = [0; 60]
+    let n: u64 = emit_ipv4(hdr, mut buf)?
+    assert n == IPV4_MIN_HEADER_LEN
+
+    let parsed = parse_ipv4(buf)?
+    assert parsed.src == src && parsed.dst == dst
+    assert parsed.proto == IpProto.Udp
+    assert parsed.total_len == 32
+    assert parsed.ident == 0x1234
+    assert parsed.ttl == 64
+    assert !parsed.is_fragmented()
+    assert parsed.header_len() == 20
+    assert parsed.total_len_u64() == 32
+    true
+}
+
+test "IPv4 emit, parse, and Ethernet padding handling are zero-alloc" {
+    assert check_ipv4_roundtrip_zero_alloc()?
+}
+
+test "IPv4 rejects bad checksum, bad version, and detects fragmentation" {
+    let src = Ipv4Addr.new(10, 0, 0, 1)
+    let dst = Ipv4Addr.new(10, 0, 0, 2)
+    let hdr = Ipv4Header.new(src, dst, .Icmp, 8, 1, 64)?
+    let buf: [u8; 28] = [0; 28]
+    let _ = emit_ipv4(hdr, mut buf)?
+
+    // Corrupt a byte in the header -> BadChecksum
+    buf[8] = 63
+    assert (try parse_ipv4(buf)) is .Err(.BadChecksum)
+
+    // Bad version
+    buf[0] = 0x65
+    assert (try parse_ipv4(buf)) is .Err(.BadVersion)
+
+    // Fragmented flag detection
+    let frag_hdr = Ipv4Header { flags: IPV4_FLAG_MF, frag_offset: 0, ..hdr }
+    assert frag_hdr.is_fragmented()
+    let offset_hdr = Ipv4Header { flags: 0, frag_offset: 1, ..hdr }
+    assert offset_hdr.is_fragmented()
+}

@@ -1,0 +1,58 @@
+/// RFC 1071 ones'-complement internet checksum helpers (`blood_net.wire`).
+namespace blood_net.wire
+
+/// Accumulates `data` into a running 32-bit ones'-complement checksum sum.
+/// Periodically folds carries so arbitrary slice lengths never overflow `u32`.
+pub fn checksum_accumulate(init: u32, data: [u8]) -> u32 {
+    let sum: u32 = (init & 0xFFFF) + (init >> 16)
+    let len: u64 = data.len()
+    let i: u64 = 0
+    while i + 2 <= len {
+        let word: u32 = std.bytes.load_u16_be(data, i).to_u32()
+        sum += word
+        if (sum & 0x8000_0000u32) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16)
+        }
+        i += 2
+    }
+    if i < len {
+        sum += data[i].to_u32() << 8
+    }
+    (sum & 0xFFFF) + (sum >> 16)
+}
+
+/// Folds a 32-bit accumulated sum into a 16-bit ones'-complement checksum.
+pub fn checksum_fold(sum: u32) -> u16 {
+    let s1: u32 = (sum & 0xFFFF) + (sum >> 16)
+    let s2: u32 = (s1 & 0xFFFF) + (s1 >> 16)
+    ~(s2.to_u16())
+}
+
+/// Computes the RFC 1071 internet checksum over `data`.
+pub fn internet_checksum(data: [u8]) -> u16 {
+    checksum_fold(checksum_accumulate(0, data))
+}
+
+/// Verifies an RFC 1071 checksum embedded inside `data`.
+pub fn verify_checksum(data: [u8]) -> bool {
+    checksum_fold(checksum_accumulate(0, data)) == 0
+}
+
+/// Computes the IPv4 pseudo-header sum used by UDP and TCP checksums.
+pub fn ipv4_pseudo_header_sum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload_len: u16) -> u32 {
+    let src_u32: u32 = src.to_u32()
+    let dst_u32: u32 = dst.to_u32()
+    let sum: u32 = (src_u32 >> 16)
+        + (src_u32 & 0xFFFF)
+        + (dst_u32 >> 16)
+        + (dst_u32 & 0xFFFF)
+        + proto.to_u32()
+        + payload_len.to_u32()
+    (sum & 0xFFFF) + (sum >> 16)
+}
+
+/// Computes the transport-layer checksum over an IPv4 pseudo-header and `segment`.
+pub fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, segment: [u8]) -> u16 {
+    let pseudo: u32 = ipv4_pseudo_header_sum(src, dst, proto, segment.len().to_u16())
+    checksum_fold(checksum_accumulate(pseudo, segment))
+}

@@ -1,0 +1,40 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_udp_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let src = Ipv4Addr.new(10, 0, 0, 1)
+    let dst = Ipv4Addr.new(10, 0, 0, 2)
+    let payload: [u8; 7] = b"hello!!"
+    let buf: [u8; 32] = [0; 32]
+    let n: u64 = emit_udp(src, dst, 12345, 53, payload, mut buf)?
+    assert n == UDP_HEADER_LEN + 7
+
+    let hdr = parse_udp(src, dst, buf[0..n])?
+    assert hdr.src_port == 12345
+    assert hdr.dst_port == 53
+    assert hdr.payload_len() == 7
+    assert hdr.checksum != 0
+    assert buf[8] == 'h' && buf[14] == '!'
+    true
+}
+
+test "UDP emit and parse with IPv4 pseudo-header checksum are zero-alloc" {
+    assert check_udp_roundtrip_zero_alloc()?
+}
+
+test "UDP accepts zero checksum and rejects mismatched pseudo-header IP" {
+    let src = Ipv4Addr.new(10, 0, 0, 1)
+    let dst = Ipv4Addr.new(10, 0, 0, 2)
+    let wrong_dst = Ipv4Addr.new(10, 0, 0, 9)
+    let buf: [u8; 16] = [0; 16]
+    let n = emit_udp(src, dst, 4000, 5000, b"test", mut buf)?
+
+    // Wrong destination IP breaks pseudo-header checksum
+    assert (try parse_udp(src, wrong_dst, buf[0..n])) is .Err(.BadChecksum)
+
+    // Zero checksum is optional in IPv4 UDP per RFC 768
+    buf[6] = 0
+    buf[7] = 0
+    let hdr = parse_udp(src, wrong_dst, buf[0..n])?
+    assert hdr.checksum == 0 && hdr.src_port == 4000 && hdr.dst_port == 5000
+}

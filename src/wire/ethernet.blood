@@ -1,0 +1,62 @@
+/// Ethernet II frame header codec (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const ETHERNET_HEADER_LEN: u64 = 14
+pub const ETHER_TYPE_IPV4: u16 = 0x0800
+pub const ETHER_TYPE_ARP: u16 = 0x0806
+pub const ETHER_TYPE_IPV6: u16 = 0x86DD
+
+@derive(Copy, Eq, Show)
+pub enum EtherType {
+    Ipv4
+    Arp
+    Ipv6
+    Unknown(u16)
+}
+
+pub fn EtherType.from_u16(raw: u16) -> EtherType {
+    match raw {
+        0x0800 => .Ipv4
+        0x0806 => .Arp
+        0x86DD => .Ipv6
+        other => .Unknown(other)
+    }
+}
+
+pub fn EtherType.to_u16(et: EtherType) -> u16 {
+    match et {
+        .Ipv4 => ETHER_TYPE_IPV4
+        .Arp => ETHER_TYPE_ARP
+        .Ipv6 => ETHER_TYPE_IPV6
+        .Unknown(v) => v
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct EthernetHeader {
+    pub dst: MacAddr
+    pub src: MacAddr
+    pub ether_type: EtherType
+}
+
+/// Parses an Ethernet II header from `frame`. The payload starts at `frame[ETHERNET_HEADER_LEN..]`.
+pub fn parse_ethernet(frame: [u8]) -> EthernetHeader fails { WireError } {
+    if frame.len() < ETHERNET_HEADER_LEN { fail .Truncated }
+    let dst = MacAddr.from_bytes(frame[0..6])?
+    let src = MacAddr.from_bytes(frame[6..12])?
+    let raw_type: u16 = std.bytes.load_u16_be(frame, 12)
+    EthernetHeader {
+        dst,
+        src,
+        ether_type: EtherType.from_u16(raw_type),
+    }
+}
+
+/// Writes an Ethernet II header into `dst[0..14]` and returns `ETHERNET_HEADER_LEN`.
+pub fn emit_ethernet(hdr: EthernetHeader, mut dst: [u8]) -> u64 fails { WireError } {
+    if dst.len() < ETHERNET_HEADER_LEN { fail .BufferTooSmall }
+    hdr.dst.write_to(mut dst, 0)?
+    hdr.src.write_to(mut dst, 6)?
+    std.bytes.store_u16_be_slice(mut dst, 12, hdr.ether_type.to_u16())
+    ETHERNET_HEADER_LEN
+}

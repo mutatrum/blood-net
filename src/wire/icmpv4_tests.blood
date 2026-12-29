@@ -1,0 +1,26 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_icmpv4_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let msg = Icmpv4Message.EchoRequest { ident: 0xABCD, seq: 7 }
+    let payload: [u8; 5] = b"ping!"
+    let buf: [u8; 32] = [0; 32]
+    let n: u64 = emit_icmpv4(msg, payload, mut buf)?
+    assert n == ICMPV4_HEADER_LEN + 5
+    let parsed = parse_icmpv4(buf[0..n])?
+    assert parsed == msg
+    assert buf[8] == 'p' && buf[12] == '!'
+    true
+}
+
+test "ICMPv4 EchoRequest emit and parse are zero-alloc" {
+    assert check_icmpv4_roundtrip_zero_alloc()?
+}
+
+test "ICMPv4 rejects corrupted payload checksum" {
+    let msg = Icmpv4Message.EchoReply { ident: 1, seq: 2 }
+    let buf: [u8; 16] = [0; 16]
+    let n = emit_icmpv4(msg, b"abcd", mut buf)?
+    buf[n - 1] = 'z'
+    assert (try parse_icmpv4(buf[0..n])) is .Err(.BadChecksum)
+}

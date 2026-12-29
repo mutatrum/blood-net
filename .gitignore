@@ -1,0 +1,11 @@
+.blood/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.out
+examples/esp32s3-slip/idf_app/build/
+examples/esp32s3-slip/idf_app/sdkconfig
+examples/esp32s3-slip/idf_app/sdkconfig.old
+examples/esp32s3-slip/blood_net_slip.h
+

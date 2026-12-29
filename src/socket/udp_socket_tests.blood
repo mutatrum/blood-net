@@ -1,0 +1,87 @@
+namespace blood_net.socket
+
+@budget(max_heap_allocs: 0)
+priv fn check_ring_wrap_zero_alloc(mut r: PacketRing) -> bool fails { SocketError } {
+    let ep = blood_net.wire.IpEndpoint.new(blood_net.wire.Ipv4Addr.new(10, 0, 0, 1), 9000)
+    let out: [u8; 16] = [0; 16]
+
+    // Push 6 bytes into 10-byte ring, pop it, then push 7 bytes (wraps around end of 10-byte ring!)
+    assert r.push(ep, b"abcdef")
+    let .Some((ep1, len1)) = r.pop_into(mut out)? else { return false }
+    assert ep1 == ep && len1 == 6 && out[0] == 'a' && out[5] == 'f'
+
+    assert r.push(ep, b"0123456")
+    assert r.bytes_used() == 7 && r.packet_count() == 1
+
+    // Small buffer fails without dropping the packet
+    let tiny: [u8; 3] = [0; 3]
+    assert (try r.pop_into(mut tiny)) is .Err(.BufferTooSmall)
+    assert r.packet_count() == 1
+
+    let .Some((ep2, len2)) = r.pop_into(mut out)? else { return false }
+    assert ep2 == ep && len2 == 7
+    assert out[0] == '0' && out[4] == '4' && out[6] == '6'
+    assert r.is_empty() && r.bytes_used() == 0
+
+    // Zero-length UDP datagram supported cleanly
+    assert r.push(ep, b"")
+    let .Some((_, len3)) = r.pop_into(mut out)? else { return false }
+    assert len3 == 0 && r.is_empty()
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_socket_set_zero_alloc(mut set: SocketSet, h: SocketHandle) -> bool fails { SocketError } {
+    let remote = blood_net.wire.IpEndpoint.new(blood_net.wire.Ipv4Addr.new(192, 168, 1, 5), 5353)
+    let local_ip = blood_net.wire.Ipv4Addr.new(192, 168, 1, 10)
+    set.udp_send_to(h, remote, b"hello")?
+
+    let .Some((slot, port, meta)) = set.find_next_udp_tx(0) else { return false }
+    assert port == 8080 && meta.remote == remote && meta.len == 5
+    let tx_out: [u8; 16] = [0; 16]
+    let .Some(tx_len) = set.peek_udp_tx_payload(slot, mut tx_out) else { return false }
+    assert tx_len == 5 && tx_out[0] == 'h' && tx_out[4] == 'o'
+    assert set.drop_udp_tx_front(slot)
+    assert set.find_next_udp_tx(0) is .None
+
+    assert set.deliver_udp(local_ip, 8080, remote, b"reply")
+    assert set.udp_can_recv(h)
+    let rx_out: [u8; 16] = [0; 16]
+    let .Some((from_ep, rx_len)) = set.udp_recv_from(h, mut rx_out)? else { return false }
+    assert from_ep == remote && rx_len == 5 && rx_out[0] == 'r' && rx_out[4] == 'y'
+    assert !set.udp_can_recv(h)
+    true
+}
+
+test "PacketRing handles wrap-around, zero-byte datagrams, and BufferTooSmall with zero allocs" {
+    let r = PacketRing.new(10, 4)
+    assert r.byte_capacity() == 10 && r.packet_capacity() == 4
+    assert check_ring_wrap_zero_alloc(mut r)?
+}
+
+test "SocketSet supports configurable per-socket sizes, generational handles, and zero-alloc I/O" {
+    let set = SocketSet.new(2)
+    // Tiny DNS/DHCP-sized socket (128 B) vs larger UDP socket (1536 B)
+    let small_sock = UdpSocket.new(128, 2, 128, 2)
+    let large_sock = UdpSocket.new(1536, 4, 1536, 4)
+
+    let h1 = set.add_udp(move small_sock)?
+    let h2 = set.add_udp(move large_sock)?
+    assert set.len() == 2
+
+    // Table full rejects 3rd socket
+    let extra = UdpSocket.new(64, 1, 64, 1)
+    assert (try set.add_udp(move extra)) is .Err(.SocketTableFull)
+
+    set.udp_bind(h1, 8080)?
+    assert check_socket_set_zero_alloc(mut set, h1)?
+
+    // Remove h2 and verify stale handle h2 is rejected even after slot reuse
+    let _removed = set.remove(h2)?
+    assert set.len() == 1
+    let reuse = UdpSocket.new(64, 1, 64, 1)
+    let h3 = set.add_udp(move reuse)?
+    assert h3.index == h2.index && h3.generation != h2.generation
+
+    assert (try set.udp_bind(h2, 9999)) is .Err(.InvalidHandle)
+}

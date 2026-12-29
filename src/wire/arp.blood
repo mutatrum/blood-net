@@ -1,0 +1,82 @@
+/// RFC 826 ARP (IPv4 over Ethernet) packet codec (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const ARP_PACKET_LEN: u64 = 28
+pub const ARP_HTYPE_ETHERNET: u16 = 1
+pub const ARP_PTYPE_IPV4: u16 = 0x0800
+pub const ARP_HLEN_ETHERNET: u8 = 6
+pub const ARP_PLEN_IPV4: u8 = 4
+
+@derive(Copy, Eq, Show)
+pub enum ArpOperation {
+    Request
+    Reply
+    Unknown(u16)
+}
+
+pub fn ArpOperation.from_u16(raw: u16) -> ArpOperation {
+    match raw {
+        1 => .Request
+        2 => .Reply
+        other => .Unknown(other)
+    }
+}
+
+pub fn ArpOperation.to_u16(op: ArpOperation) -> u16 {
+    match op {
+        .Request => 1
+        .Reply => 2
+        .Unknown(v) => v
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ArpPacket {
+    pub operation: ArpOperation
+    pub src_mac: MacAddr
+    pub src_ip: Ipv4Addr
+    pub dst_mac: MacAddr
+    pub dst_ip: Ipv4Addr
+}
+
+/// Parses an IPv4-over-Ethernet ARP packet from `buf`.
+pub fn parse_arp(buf: [u8]) -> ArpPacket fails { WireError } {
+    if buf.len() < ARP_PACKET_LEN { fail .Truncated }
+    let htype: u16 = std.bytes.load_u16_be(buf, 0)
+    let ptype: u16 = std.bytes.load_u16_be(buf, 2)
+    let hlen: u8 = buf[4]
+    let plen: u8 = buf[5]
+    if htype != ARP_HTYPE_ETHERNET
+        || ptype != ARP_PTYPE_IPV4
+        || hlen != ARP_HLEN_ETHERNET
+        || plen != ARP_PLEN_IPV4 {
+        fail .UnsupportedProtocol
+    }
+    let op_raw: u16 = std.bytes.load_u16_be(buf, 6)
+    let src_mac = MacAddr.from_bytes(buf[8..14])?
+    let src_ip = Ipv4Addr.from_bytes(buf[14..18])?
+    let dst_mac = MacAddr.from_bytes(buf[18..24])?
+    let dst_ip = Ipv4Addr.from_bytes(buf[24..28])?
+    ArpPacket {
+        operation: ArpOperation.from_u16(op_raw),
+        src_mac,
+        src_ip,
+        dst_mac,
+        dst_ip,
+    }
+}
+
+/// Serializes an IPv4-over-Ethernet ARP packet into `dst[0..28]` and returns `ARP_PACKET_LEN`.
+pub fn emit_arp(pkt: ArpPacket, mut dst: [u8]) -> u64 fails { WireError } {
+    if dst.len() < ARP_PACKET_LEN { fail .BufferTooSmall }
+    std.bytes.store_u16_be_slice(mut dst, 0, ARP_HTYPE_ETHERNET)
+    std.bytes.store_u16_be_slice(mut dst, 2, ARP_PTYPE_IPV4)
+    dst[4] = ARP_HLEN_ETHERNET
+    dst[5] = ARP_PLEN_IPV4
+    std.bytes.store_u16_be_slice(mut dst, 6, pkt.operation.to_u16())
+    pkt.src_mac.write_to(mut dst, 8)?
+    pkt.src_ip.write_to(mut dst, 14)?
+    pkt.dst_mac.write_to(mut dst, 18)?
+    pkt.dst_ip.write_to(mut dst, 24)?
+    ARP_PACKET_LEN
+}

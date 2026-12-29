@@ -1,0 +1,176 @@
+/// Fixed-size zero-allocation ARP neighbor cache (`blood_net.iface`).
+namespace blood_net.iface
+
+pub const ARP_CACHE_SIZE: u64 = 16
+pub const ARP_PENDING_SIZE: u64 = 4
+pub const ARP_DEFAULT_TTL_MS: u64 = 60_000
+pub const ARP_RETRY_INTERVAL_MS: u64 = 1_000
+
+@derive(Copy, Eq)
+priv struct ArpEntry {
+    priv valid: bool
+    priv ip: blood_net.wire.Ipv4Addr
+    priv mac: blood_net.wire.MacAddr
+    priv inserted_at_ms: u64
+}
+
+priv fn empty_arp_entry() -> ArpEntry {
+    ArpEntry {
+        valid: false,
+        ip: blood_net.wire.Ipv4Addr.unspecified(),
+        mac: blood_net.wire.MacAddr.zero(),
+        inserted_at_ms: 0,
+    }
+}
+
+@derive(Copy, Eq)
+priv struct ArpPending {
+    priv valid: bool
+    priv ip: blood_net.wire.Ipv4Addr
+    priv last_sent_ms: u64
+}
+
+priv fn empty_arp_pending() -> ArpPending {
+    ArpPending {
+        valid: false,
+        ip: blood_net.wire.Ipv4Addr.unspecified(),
+        last_sent_ms: 0,
+    }
+}
+
+/// Fixed-capacity IPv4 -> MAC neighbor cache with TTL expiration, oldest-entry eviction,
+/// and per-IP ARP request rate limiting. Zero heap allocations.
+pub struct ArpCache {
+    priv entries: [ArpEntry; 16]
+    priv pending: [ArpPending; 4]
+    priv ttl_ms: u64
+    priv retry_interval_ms: u64
+}
+
+pub fn ArpCache.new() -> ArpCache {
+    ArpCache.with_timeouts(ARP_DEFAULT_TTL_MS, ARP_RETRY_INTERVAL_MS)
+}
+
+pub fn ArpCache.with_timeouts(ttl_ms: u64, retry_interval_ms: u64) -> ArpCache {
+    let e = empty_arp_entry()
+    let p = empty_arp_pending()
+    ArpCache {
+        entries: [e, e, e, e, e, e, e, e, e, e, e, e, e, e, e, e],
+        pending: [p, p, p, p],
+        ttl_ms,
+        retry_interval_ms,
+    }
+}
+
+priv fn entry_is_fresh(e: ArpEntry, ttl_ms: u64, now_ms: u64) -> bool {
+    e.valid && now_ms >= e.inserted_at_ms && (now_ms - e.inserted_at_ms) < ttl_ms
+}
+
+/// Looks up a fresh MAC address for `ip` at timestamp `now_ms`.
+pub fn ArpCache.lookup(c: ArpCache, ip: blood_net.wire.Ipv4Addr, now_ms: u64) -> Option<blood_net.wire.MacAddr> {
+    for i in 0u64..ARP_CACHE_SIZE {
+        let e: ArpEntry = c.entries[i]
+        if e.ip == ip && entry_is_fresh(e, c.ttl_ms, now_ms) {
+            return .Some(e.mac)
+        }
+    }
+    .None
+}
+
+/// Inserts or refreshes `(ip, mac)` at `now_ms`, evicting an expired or oldest entry if full.
+pub fn ArpCache.insert(mut c: ArpCache, ip: blood_net.wire.Ipv4Addr, mac: blood_net.wire.MacAddr, now_ms: u64) {
+    if ip.is_unspecified() || !mac.is_unicast() {
+        return
+    }
+
+    // Clear any pending request tracker for this IP
+    for p_idx in 0u64..ARP_PENDING_SIZE {
+        if c.pending[p_idx].valid && c.pending[p_idx].ip == ip {
+            c.pending[p_idx].valid = false
+        }
+    }
+
+    // 1. Update existing entry for `ip`
+    for i in 0u64..ARP_CACHE_SIZE {
+        if c.entries[i].valid && c.entries[i].ip == ip {
+            c.entries[i] = ArpEntry { valid: true, ip, mac, inserted_at_ms: now_ms }
+            return
+        }
+    }
+
+    // 2. Use first empty or expired slot
+    for i in 0u64..ARP_CACHE_SIZE {
+        if !entry_is_fresh(c.entries[i], c.ttl_ms, now_ms) {
+            c.entries[i] = ArpEntry { valid: true, ip, mac, inserted_at_ms: now_ms }
+            return
+        }
+    }
+
+    // 3. Evict oldest entry
+    let oldest_idx: u64 = 0
+    let oldest_ts: u64 = c.entries[0].inserted_at_ms
+    for i in 1u64..ARP_CACHE_SIZE {
+        if c.entries[i].inserted_at_ms < oldest_ts {
+            oldest_idx = i
+            oldest_ts = c.entries[i].inserted_at_ms
+        }
+    }
+    c.entries[oldest_idx] = ArpEntry { valid: true, ip, mac, inserted_at_ms: now_ms }
+}
+
+/// Returns `true` if an ARP request for `ip` may be emitted at `now_ms`, updating rate-limit state.
+pub fn ArpCache.should_request(mut c: ArpCache, ip: blood_net.wire.Ipv4Addr, now_ms: u64) -> bool {
+    if ip.is_unspecified() { return false }
+
+    // Check existing pending tracker
+    for i in 0u64..ARP_PENDING_SIZE {
+        if c.pending[i].valid && c.pending[i].ip == ip {
+            if now_ms >= c.pending[i].last_sent_ms
+                && (now_ms - c.pending[i].last_sent_ms) < c.retry_interval_ms {
+                return false
+            }
+            c.pending[i].last_sent_ms = now_ms
+            return true
+        }
+    }
+
+    // Allocate empty pending slot
+    for i in 0u64..ARP_PENDING_SIZE {
+        if !c.pending[i].valid {
+            c.pending[i] = ArpPending { valid: true, ip, last_sent_ms: now_ms }
+            return true
+        }
+    }
+
+    // Evict oldest pending slot
+    let oldest_idx: u64 = 0
+    let oldest_ts: u64 = c.pending[0].last_sent_ms
+    for i in 1u64..ARP_PENDING_SIZE {
+        if c.pending[i].last_sent_ms < oldest_ts {
+            oldest_idx = i
+            oldest_ts = c.pending[i].last_sent_ms
+        }
+    }
+    c.pending[oldest_idx] = ArpPending { valid: true, ip, last_sent_ms: now_ms }
+    true
+}
+
+/// Invalidates all expired entries at `now_ms`.
+pub fn ArpCache.purge_expired(mut c: ArpCache, now_ms: u64) {
+    for i in 0u64..ARP_CACHE_SIZE {
+        if c.entries[i].valid && !entry_is_fresh(c.entries[i], c.ttl_ms, now_ms) {
+            c.entries[i].valid = false
+        }
+    }
+}
+
+/// Counts active unexpired entries at `now_ms`.
+pub fn ArpCache.active_count(c: ArpCache, now_ms: u64) -> u64 {
+    let count: u64 = 0
+    for i in 0u64..ARP_CACHE_SIZE {
+        if entry_is_fresh(c.entries[i], c.ttl_ms, now_ms) {
+            count += 1
+        }
+    }
+    count
+}

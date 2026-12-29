@@ -1,0 +1,28 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_arp_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let pkt = ArpPacket {
+        operation: .Request,
+        src_mac: MacAddr.new(0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE),
+        src_ip: Ipv4Addr.new(10, 0, 0, 2),
+        dst_mac: MacAddr.zero(),
+        dst_ip: Ipv4Addr.new(10, 0, 0, 1),
+    }
+    let buf: [u8; 32] = [0; 32]
+    let n: u64 = emit_arp(pkt, mut buf)?
+    assert n == ARP_PACKET_LEN
+    let parsed: ArpPacket = parse_arp(buf[0..n])?
+    assert parsed == pkt
+    true
+}
+
+test "ARP emit and parse roundtrip is zero-alloc" {
+    assert check_arp_roundtrip_zero_alloc()?
+}
+
+test "ARP rejects unsupported hardware or protocol types" {
+    let buf: [u8; 28] = [0; 28]
+    buf[1] = 2 // non-Ethernet htype
+    assert (try parse_arp(buf)) is .Err(.UnsupportedProtocol)
+}

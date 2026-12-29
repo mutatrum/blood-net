@@ -1,0 +1,28 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_ethernet_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let hdr = EthernetHeader {
+        dst: MacAddr.new(0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01),
+        src: MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x02),
+        ether_type: .Ipv4,
+    }
+    let buf: [u8; 32] = [0; 32]
+    let written: u64 = emit_ethernet(hdr, mut buf)?
+    assert written == ETHERNET_HEADER_LEN
+    let parsed: EthernetHeader = parse_ethernet(buf)?
+    assert parsed == hdr
+    true
+}
+
+test "ethernet II emit and parse roundtrip is zero-alloc" {
+    assert check_ethernet_roundtrip_zero_alloc()?
+}
+
+test "ethernet II rejects truncated frames and small output buffers" {
+    let short: [u8; 13] = [0; 13]
+    assert (try parse_ethernet(short)) is .Err(.Truncated)
+
+    let hdr = EthernetHeader { dst: MacAddr.broadcast(), src: MacAddr.zero(), ether_type: .Arp }
+    assert (try emit_ethernet(hdr, mut short)) is .Err(.BufferTooSmall)
+}

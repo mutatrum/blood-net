@@ -1,0 +1,135 @@
+/// RFC 1055 SLIP loopback driver (`Medium.Ip`) exercising byte-stream framing (`blood_net.driver`).
+namespace blood_net.driver
+
+pub const SLIP_WIRE_BUF_LEN: u64 = 3074
+
+/// In-memory `Medium.Ip` driver that encodes every TX packet into RFC 1055 SLIP wire bytes
+/// and decodes those bytes byte-by-byte through `blood_net.wire.SlipDecoder` into its RX ring.
+pub struct SlipLoopbackDriver {
+    priv caps: Capabilities
+    priv link: LinkState
+    priv tx_staging: [u8; 1536]
+    priv slip_wire: [u8; 3074]
+    priv rx_staging: [u8; 1536]
+    priv decoder: blood_net.wire.SlipDecoder
+    priv rx_ring: FrameRing
+    priv rx_leased: bool
+    priv tx_leased: bool
+    priv wire_bytes_sent: u64
+}
+
+pub fn SlipLoopbackDriver.new(mtu: u64) -> SlipLoopbackDriver {
+    let clamped_mtu: u64 = if mtu > DEFAULT_IP_MTU { DEFAULT_IP_MTU } else { mtu }
+    SlipLoopbackDriver {
+        caps: Capabilities {
+            medium: .Ip,
+            max_transmission_unit: clamped_mtu,
+            mac_addr: .None,
+            max_burst_size: .Some(DRIVER_RING_SLOTS),
+        },
+        link: .Up,
+        tx_staging: [0; 1536],
+        slip_wire: [0; 3074],
+        rx_staging: [0; 1536],
+        decoder: blood_net.wire.SlipDecoder.new(),
+        rx_ring: frame_ring_new(),
+        rx_leased: false,
+        tx_leased: false,
+        wire_bytes_sent: 0,
+    }
+}
+
+pub fn SlipLoopbackDriver.set_link_state(mut d: SlipLoopbackDriver, state: LinkState) {
+    d.link = state
+}
+
+pub fn SlipLoopbackDriver.wire_bytes_sent(d: SlipLoopbackDriver) -> u64 {
+    d.wire_bytes_sent
+}
+
+/// Feeds raw SLIP-encoded bytes into the driver's streaming decoder; completed packets enter RX.
+pub fn SlipLoopbackDriver.feed_wire_bytes(mut d: SlipLoopbackDriver, bytes: [u8]) -> u64 {
+    let completed: u64 = 0
+    for i in 0u64..bytes.len() {
+        match d.decoder.push_byte(bytes[i], mut d.rx_staging) {
+            .Pending => ()
+            .Frame(n) => {
+                if frame_ring_push_copy(mut d.rx_ring, d.rx_staging[0..n]) {
+                    completed += 1
+                }
+            }
+            .Error(_) => ()
+        }
+    }
+    completed
+}
+
+impl NetDriver for SlipLoopbackDriver {
+    fn capabilities(d: SlipLoopbackDriver) -> Capabilities { d.caps }
+    fn medium(d: SlipLoopbackDriver) -> Medium { d.caps.medium }
+    fn mtu(d: SlipLoopbackDriver) -> u64 { d.caps.max_transmission_unit }
+    fn mac_addr(d: SlipLoopbackDriver) -> Option<blood_net.wire.MacAddr> { d.caps.mac_addr }
+    fn link_state(d: SlipLoopbackDriver) -> LinkState { d.link }
+
+    fn rx_poll(mut d: SlipLoopbackDriver) -> Option<RxToken> {
+        if d.link is .Down || d.rx_leased || frame_ring_is_empty(d.rx_ring) {
+            return .None
+        }
+        let idx: u64 = d.rx_ring.head
+        let frame_len: u64 = d.rx_ring.slots[idx].len
+        d.rx_leased = true
+        .Some(RxToken.new(idx, frame_len))
+    }
+
+    fn rx_bytes(d: SlipLoopbackDriver, tok: RxToken) -> [u8] {
+        d.rx_ring.slots[tok.slot()].data[0..tok.len()]
+    }
+
+    fn rx_release(mut d: SlipLoopbackDriver, move tok: RxToken) {
+        let _ = tok.into_parts()
+        d.rx_ring.head = (d.rx_ring.head + 1) % DRIVER_RING_SLOTS
+        d.rx_ring.count -= 1
+        d.rx_leased = false
+    }
+
+    fn tx_poll(mut d: SlipLoopbackDriver, len: u64) -> Option<TxToken> {
+        let limit: u64 = d.caps.max_transmission_unit
+        if d.link is .Down || d.tx_leased || frame_ring_is_full(d.rx_ring) || len > limit || len > FRAME_SLOT_LEN {
+            return .None
+        }
+        d.tx_leased = true
+        .Some(TxToken.new(0, limit))
+    }
+
+    fn tx_consume(mut d: SlipLoopbackDriver, move tok: TxToken, len: u64, f: (mut [u8]) -> u64) -> bool {
+        let (_slot, cap) = tok.into_parts()
+        d.tx_leased = false
+        if len > cap || len > FRAME_SLOT_LEN {
+            return false
+        }
+        let written: u64 = f(mut d.tx_staging[0..len])
+        if written == 0 || written > len {
+            return false
+        }
+        let .Ok(encoded_len) = try blood_net.wire.slip_encode(d.tx_staging[0..written], mut d.slip_wire) else {
+            return false
+        }
+        d.wire_bytes_sent += encoded_len
+        for i in 0u64..encoded_len {
+            let b: u8 = d.slip_wire[i]
+            match d.decoder.push_byte(b, mut d.rx_staging) {
+                .Pending => ()
+                .Frame(n) => {
+                    let _ = frame_ring_push_copy(mut d.rx_ring, d.rx_staging[0..n])
+                }
+                .Error(_) => return false
+            }
+        }
+        true
+    }
+
+    fn tx_cancel(mut d: SlipLoopbackDriver, move tok: TxToken) {
+        let _ = tok.into_parts()
+        d.tx_leased = false
+    }
+}

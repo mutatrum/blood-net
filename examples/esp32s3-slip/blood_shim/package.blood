@@ -1,0 +1,18 @@
+/// ESP32-S3 live SLIP (`Medium.Ip`) ping + UDP echo staticlib shim over `blood_net`.
+Package {
+    name: "blood_net_slip"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "blood_net", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_net_selftest",
+            "blood_net_slip_run",
+            "esp_slip_read",
+            "esp_slip_write",
+            "esp_now_ms",
+        ]
+    }
+}

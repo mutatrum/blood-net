@@ -1,0 +1,82 @@
+/// RFC 792 ICMPv4 packet codec (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const ICMPV4_HEADER_LEN: u64 = 8
+pub const ICMP_TYPE_ECHO_REPLY: u8 = 0
+pub const ICMP_TYPE_DEST_UNREACHABLE: u8 = 3
+pub const ICMP_TYPE_ECHO_REQUEST: u8 = 8
+
+@derive(Copy, Eq, Show)
+pub enum Icmpv4Message {
+    EchoRequest { ident: u16, seq: u16 }
+    EchoReply { ident: u16, seq: u16 }
+    DestUnreachable { code: u8 }
+    Other { msg_type: u8, code: u8, rest: u32 }
+}
+
+/// Parses and checksum-verifies an ICMPv4 message from `buf`.
+/// The message payload starts at `buf[ICMPV4_HEADER_LEN..]`.
+pub fn parse_icmpv4(buf: [u8]) -> Icmpv4Message fails { WireError } {
+    if buf.len() < ICMPV4_HEADER_LEN { fail .Truncated }
+    if !verify_checksum(buf) { fail .BadChecksum }
+    let msg_type: u8 = buf[0]
+    let code: u8 = buf[1]
+    if msg_type == ICMP_TYPE_ECHO_REQUEST && code == 0 {
+        return .EchoRequest {
+            ident: std.bytes.load_u16_be(buf, 4),
+            seq: std.bytes.load_u16_be(buf, 6),
+        }
+    }
+    if msg_type == ICMP_TYPE_ECHO_REPLY && code == 0 {
+        return .EchoReply {
+            ident: std.bytes.load_u16_be(buf, 4),
+            seq: std.bytes.load_u16_be(buf, 6),
+        }
+    }
+    if msg_type == ICMP_TYPE_DEST_UNREACHABLE {
+        return .DestUnreachable { code }
+    }
+    .Other {
+        msg_type,
+        code,
+        rest: std.bytes.load_u32_be(buf, 4),
+    }
+}
+
+/// Emits an ICMPv4 message and `payload` into `dst`, filling the RFC 1071 checksum.
+/// Returns `ICMPV4_HEADER_LEN + payload.len()`.
+pub fn emit_icmpv4(msg: Icmpv4Message, payload: [u8], mut dst: [u8]) -> u64 fails { WireError } {
+    let total: u64 = ICMPV4_HEADER_LEN + payload.len()
+    if dst.len() < total { fail .BufferTooSmall }
+    match msg {
+        .EchoRequest { ident, seq } => {
+            dst[0] = ICMP_TYPE_ECHO_REQUEST
+            dst[1] = 0
+            std.bytes.store_u16_be_slice(mut dst, 4, ident)
+            std.bytes.store_u16_be_slice(mut dst, 6, seq)
+        }
+        .EchoReply { ident, seq } => {
+            dst[0] = ICMP_TYPE_ECHO_REPLY
+            dst[1] = 0
+            std.bytes.store_u16_be_slice(mut dst, 4, ident)
+            std.bytes.store_u16_be_slice(mut dst, 6, seq)
+        }
+        .DestUnreachable { code } => {
+            dst[0] = ICMP_TYPE_DEST_UNREACHABLE
+            dst[1] = code
+            std.bytes.store_u32_be_slice(mut dst, 4, 0)
+        }
+        .Other { msg_type, code, rest } => {
+            dst[0] = msg_type
+            dst[1] = code
+            std.bytes.store_u32_be_slice(mut dst, 4, rest)
+        }
+    }
+    std.bytes.store_u16_be_slice(mut dst, 2, 0)
+    if payload.len() > 0 {
+        let _ = std.slice.copy_bytes(mut dst[ICMPV4_HEADER_LEN..total], payload)
+    }
+    let csum: u16 = internet_checksum(dst[0..total])
+    std.bytes.store_u16_be_slice(mut dst, 2, csum)
+    total
+}

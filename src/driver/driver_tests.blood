@@ -1,0 +1,104 @@
+namespace blood_net.driver
+
+priv fn send_frame<D: NetDriver>(mut d: D, payload: [u8]) -> bool {
+    let .Some(tok) = d.tx_poll(payload.len()) else { return false }
+    d.tx_consume(move tok, payload.len()) { mut dst =>
+        std.slice.copy_bytes(mut dst, payload)
+    }
+}
+
+priv fn recv_frame_into<D: NetDriver>(mut d: D, mut out: [u8]) -> Option<u64> {
+    let .Some(tok) = d.rx_poll() else { return .None }
+    let frame: [u8] = d.rx_bytes(tok)
+    let n: u64 = frame.len()
+    let copied: u64 = std.slice.copy_bytes(mut out, frame)
+    d.rx_release(move tok)
+    if copied < n { .None } else { .Some(n) }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_loopback_zero_alloc(mut d: LoopbackDriver) -> bool {
+    let out: [u8; 64] = [0; 64]
+    // Wrap around the 8-slot ring multiple times
+    for round in 0u64..12 {
+        let msg: [u8; 4] = [0xAA, round.to_u8(), 0x55, 0xFF]
+        assert send_frame(mut d, msg)
+        let .Some(n) = recv_frame_into(mut d, mut out) else { return false }
+        assert n == 4
+        assert out[0] == 0xAA && out[1] == round.to_u8() && out[3] == 0xFF
+    }
+    assert d.queued_frames() == 0
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_slip_driver_zero_alloc(mut d: SlipLoopbackDriver) -> bool {
+    let pkt: [u8; 6] = [0x45, blood_net.wire.SLIP_END, 0x00, blood_net.wire.SLIP_ESC, 0x11, 0x22]
+    assert d.medium() is .Ip
+    assert d.mac_addr() is .None
+    assert d.mtu() == 1500
+    assert send_frame(mut d, pkt)
+    assert d.wire_bytes_sent() == 10
+
+    let out: [u8; 32] = [0; 32]
+    let .Some(n) = recv_frame_into(mut d, mut out) else { return false }
+    assert n == 6
+    for i in 0u64..6 {
+        assert out[i] == pkt[i]
+    }
+    true
+}
+
+test "LoopbackDriver ring wrap-around is zero-alloc" {
+    let mac = blood_net.wire.MacAddr.new(0x02, 0, 0, 0, 0, 1)
+    let d = LoopbackDriver.ethernet(mac, 1500)
+    assert d.medium() is .Ethernet
+    assert d.mac_addr() == .Some(mac)
+    assert d.mtu() == 1500
+    assert check_loopback_zero_alloc(mut d)
+}
+
+test "MockDriver handles RX inject, TX capture, link-down, and TX backpressure" {
+    let mac = blood_net.wire.MacAddr.new(0x02, 0, 0, 0, 0, 2)
+    let d = MockDriver.ethernet(mac, 1500)
+
+    assert d.inject_rx(b"incoming")
+    assert d.rx_queued() == 1
+
+    let buf: [u8; 32] = [0; 32]
+    let .Some(n) = recv_frame_into(mut d, mut buf) else { assert false; return }
+    assert n == 8 && buf[0] == 'i' && buf[7] == 'g'
+
+    // TX backpressure
+    d.set_tx_blocked(true)
+    assert !send_frame(mut d, b"blocked")
+    assert d.tx_queued() == 0
+
+    // Unblock TX and cancel a token
+    d.set_tx_blocked(false)
+    let .Some(tok) = d.tx_poll(4) else { assert false; return }
+    d.tx_cancel(move tok)
+    assert d.tx_queued() == 0
+
+    // Normal TX capture
+    assert send_frame(mut d, b"outbound")
+    assert d.tx_queued() == 1
+    let .Some(tx_n) = d.pop_tx(mut buf) else { assert false; return }
+    assert tx_n == 8 && buf[0] == 'o' && buf[7] == 'd'
+
+    // Link down blocks RX and TX
+    d.set_link_state(.Down)
+    assert !send_frame(mut d, b"down")
+    match d.rx_poll() {
+        .None => ()
+        .Some(tok) => {
+            d.rx_release(move tok)
+            assert false
+        }
+    }
+}
+
+test "SlipLoopbackDriver encodes and decodes RFC 1055 frames with zero allocs" {
+    let d = SlipLoopbackDriver.new(1500)
+    assert check_slip_driver_zero_alloc(mut d)
+}

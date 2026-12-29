@@ -1,0 +1,242 @@
+/// Fixed-capacity generational `SocketSet` (`blood_net.socket`).
+namespace blood_net.socket
+
+/// Generational handle identifying a socket inside a `SocketSet`.
+@derive(Copy, Eq, Hash, Show)
+pub struct SocketHandle {
+    pub index: u64
+    pub generation: u64
+}
+
+/// Any socket managed by `SocketSet` (extensible to TCP/DHCP/DNS in later phases).
+pub enum Socket {
+    Udp(UdpSocket)
+}
+
+priv struct SocketSlot {
+    priv generation: u64
+    priv socket: Option<Socket>
+}
+
+/// Fixed-capacity socket table pre-allocated once at startup.
+/// Adding, removing, sending, receiving, and polling sockets allocate zero heap memory.
+pub struct SocketSet {
+    priv slots: Vec<SocketSlot>
+    priv active_count: u64
+}
+
+/// Creates a `SocketSet` holding up to `max_sockets` concurrent sockets.
+pub fn SocketSet.new(max_sockets: u64) -> SocketSet {
+    let slots: Vec<SocketSlot> = Vec.with_capacity(max_sockets)
+    for _ in 0u64..max_sockets {
+        slots.push(SocketSlot { generation: 1, socket: .None })
+    }
+    SocketSet { slots, active_count: 0 }
+}
+
+pub fn SocketSet.capacity(set: SocketSet) -> u64 {
+    set.slots.len()
+}
+
+pub fn SocketSet.len(set: SocketSet) -> u64 {
+    set.active_count
+}
+
+pub fn SocketSet.is_empty(set: SocketSet) -> bool {
+    set.active_count == 0
+}
+
+/// Inserts a `UdpSocket` into the first free slot and returns its generational `SocketHandle`.
+pub fn SocketSet.add_udp(mut set: SocketSet, move sock: UdpSocket) -> SocketHandle fails { SocketError } {
+    for i in 0u64..set.slots.len() {
+        if set.slots[i].socket is .None {
+            let gen: u64 = set.slots[i].generation
+            set.slots[i].socket = .Some(.Udp(move sock))
+            set.active_count += 1
+            return SocketHandle { index: i, generation: gen }
+        }
+    }
+    fail .SocketTableFull
+}
+
+/// Removes and returns the socket at `handle`, bumping the slot generation to invalidate stale handles.
+pub fn SocketSet.remove(mut set: SocketSet, handle: SocketHandle) -> Socket fails { SocketError } {
+    if handle.index >= set.slots.len() { fail .InvalidHandle }
+    if set.slots[handle.index].generation != handle.generation { fail .InvalidHandle }
+    let taken: Option<Socket> = std.mem.replace(mut set.slots[handle.index].socket, .None)
+    match move taken {
+        .Some(sock) => {
+            set.slots[handle.index].generation += 1
+            set.active_count -= 1
+            sock
+        }
+        .None => fail .InvalidHandle
+    }
+}
+
+priv fn take_udp_slot(mut set: SocketSet, handle: SocketHandle) -> UdpSocket fails { SocketError } {
+    if handle.index >= set.slots.len() { fail .InvalidHandle }
+    if set.slots[handle.index].generation != handle.generation { fail .InvalidHandle }
+    let taken: Option<Socket> = std.mem.replace(mut set.slots[handle.index].socket, .None)
+    match move taken {
+        .Some(.Udp(sock)) => sock
+        .None => fail .InvalidHandle
+    }
+}
+
+priv fn put_udp_slot(mut set: SocketSet, index: u64, move sock: UdpSocket) {
+    set.slots[index].socket = .Some(.Udp(move sock))
+}
+
+pub fn SocketSet.udp_bind(mut set: SocketSet, handle: SocketHandle, port: u16) fails { SocketError } {
+    let sock = take_udp_slot(mut set, handle)?
+    let res: Result<(), SocketError> = try sock.bind(port)
+    put_udp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.udp_bind_addr(mut set: SocketSet, handle: SocketHandle, endpoint: blood_net.wire.IpEndpoint) fails { SocketError } {
+    let sock = take_udp_slot(mut set, handle)?
+    let res: Result<(), SocketError> = try sock.bind_addr(endpoint)
+    put_udp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.udp_close(mut set: SocketSet, handle: SocketHandle) fails { SocketError } {
+    let sock = take_udp_slot(mut set, handle)?
+    sock.close()
+    put_udp_slot(mut set, handle.index, move sock)
+}
+
+pub fn SocketSet.udp_send_to(
+    mut set: SocketSet,
+    handle: SocketHandle,
+    remote: blood_net.wire.IpEndpoint,
+    payload: [u8]
+) fails { SocketError } {
+    let sock = take_udp_slot(mut set, handle)?
+    let res: Result<(), SocketError> = try sock.send_to(remote, payload)
+    put_udp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.udp_recv_from(
+    mut set: SocketSet,
+    handle: SocketHandle,
+    mut dst: [u8]
+) -> Option<(blood_net.wire.IpEndpoint, u64)> fails { SocketError } {
+    let sock = take_udp_slot(mut set, handle)?
+    let res: Result<Option<(blood_net.wire.IpEndpoint, u64)>, SocketError> = try sock.recv_from(mut dst)
+    put_udp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(v) => v
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.udp_can_recv(set: SocketSet, handle: SocketHandle) -> bool {
+    if handle.index >= set.slots.len() { return false }
+    if set.slots[handle.index].generation != handle.generation { return false }
+    match set.slots[handle.index].socket {
+        .Some(.Udp(sock)) => sock.can_recv()
+        .None => false
+    }
+}
+
+pub fn SocketSet.udp_can_send(set: SocketSet, handle: SocketHandle, payload_len: u64) -> bool {
+    if handle.index >= set.slots.len() { return false }
+    if set.slots[handle.index].generation != handle.generation { return false }
+    match set.slots[handle.index].socket {
+        .Some(.Udp(sock)) => sock.can_send(payload_len)
+        .None => false
+    }
+}
+
+/// Delivers an inbound UDP datagram to the first bound socket matching `(dst_ip, dst_port)`.
+/// Returns `true` if delivered.
+pub fn SocketSet.deliver_udp(
+    mut set: SocketSet,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    dst_port: u16,
+    remote: blood_net.wire.IpEndpoint,
+    payload: [u8]
+) -> bool {
+    for i in 0u64..set.slots.len() {
+        let matches: bool = match set.slots[i].socket {
+            .Some(.Udp(sock)) => sock.matches_dst(dst_ip, dst_port)
+            .None => false
+        }
+        if matches {
+            let taken: Option<Socket> = std.mem.replace(mut set.slots[i].socket, .None)
+            match move taken {
+                .Some(.Udp(sock)) => {
+                    let ok: bool = sock.deliver_rx(remote, payload)
+                    put_udp_slot(mut set, i, move sock)
+                    return ok
+                }
+                .None => ()
+            }
+        }
+    }
+    false
+}
+
+/// Finds the first UDP socket (at or after `start_slot`) with a queued outbound datagram.
+/// Returns `.Some((slot_index, local_port, PacketMeta))`.
+pub fn SocketSet.find_next_udp_tx(
+    set: SocketSet,
+    start_slot: u64
+) -> Option<(u64, u16, PacketMeta)> {
+    let n: u64 = set.slots.len()
+    let i: u64 = start_slot
+    while i < n {
+        match set.slots[i].socket {
+            .Some(.Udp(sock)) => {
+                if sock.is_open() {
+                    if sock.peek_tx_meta() is .Some(meta) {
+                        return .Some((i, sock.local_port(), meta))
+                    }
+                }
+            }
+            .None => ()
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Copies the front outbound UDP payload from `slot_index` into `dst` without removing it.
+pub fn SocketSet.peek_udp_tx_payload(set: SocketSet, slot_index: u64, mut dst: [u8]) -> Option<u64> {
+    if slot_index >= set.slots.len() { return .None }
+    match set.slots[slot_index].socket {
+        .Some(.Udp(sock)) => {
+            let .Ok(opt) = try sock.peek_tx_into(mut dst) else { return .None }
+            let .Some((_remote, len)) = opt else { return .None }
+            .Some(len)
+        }
+        .None => .None
+    }
+}
+
+/// Drops the front outbound UDP datagram from `slot_index` after successful transmission.
+pub fn SocketSet.drop_udp_tx_front(mut set: SocketSet, slot_index: u64) -> bool {
+    if slot_index >= set.slots.len() { return false }
+    let taken: Option<Socket> = std.mem.replace(mut set.slots[slot_index].socket, .None)
+    match move taken {
+        .Some(.Udp(sock)) => {
+            let ok: bool = sock.drop_tx_front()
+            put_udp_slot(mut set, slot_index, move sock)
+            ok
+        }
+        .None => false
+    }
+}

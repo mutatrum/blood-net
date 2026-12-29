@@ -1,0 +1,148 @@
+/// RFC 791 IPv4 packet header codec (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const IPV4_MIN_HEADER_LEN: u64 = 20
+pub const IP_PROTO_ICMP: u8 = 1
+pub const IP_PROTO_TCP: u8 = 6
+pub const IP_PROTO_UDP: u8 = 17
+pub const IPV4_FLAG_DF: u8 = 0x02
+pub const IPV4_FLAG_MF: u8 = 0x01
+
+@derive(Copy, Eq, Show)
+pub enum IpProto {
+    Icmp
+    Tcp
+    Udp
+    Unknown(u8)
+}
+
+pub fn IpProto.from_u8(raw: u8) -> IpProto {
+    match raw {
+        1 => .Icmp
+        6 => .Tcp
+        17 => .Udp
+        other => .Unknown(other)
+    }
+}
+
+pub fn IpProto.to_u8(p: IpProto) -> u8 {
+    match p {
+        .Icmp => IP_PROTO_ICMP
+        .Tcp => IP_PROTO_TCP
+        .Udp => IP_PROTO_UDP
+        .Unknown(v) => v
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Ipv4Header {
+    pub ihl: u8
+    pub dscp_ecn: u8
+    pub total_len: u16
+    pub ident: u16
+    pub flags: u8
+    pub frag_offset: u16
+    pub ttl: u8
+    pub proto: IpProto
+    pub checksum: u16
+    pub src: Ipv4Addr
+    pub dst: Ipv4Addr
+}
+
+/// Builds a standard 20-byte IPv4 header with DF set.
+pub fn Ipv4Header.new(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: IpProto,
+    payload_len: u16,
+    ident: u16,
+    ttl: u8
+) -> Ipv4Header fails { WireError } {
+    let total_u64: u64 = IPV4_MIN_HEADER_LEN + payload_len.to_u64()
+    if total_u64 > 65535 { fail .BadLength }
+    Ipv4Header {
+        ihl: 20,
+        dscp_ecn: 0,
+        total_len: total_u64.to_u16(),
+        ident,
+        flags: IPV4_FLAG_DF,
+        frag_offset: 0,
+        ttl,
+        proto,
+        checksum: 0,
+        src,
+        dst,
+    }
+}
+
+pub fn Ipv4Header.is_fragmented(h: Ipv4Header) -> bool {
+    (h.flags & IPV4_FLAG_MF) != 0 || h.frag_offset != 0
+}
+
+pub fn Ipv4Header.header_len(h: Ipv4Header) -> u64 {
+    h.ihl.to_u64()
+}
+
+pub fn Ipv4Header.total_len_u64(h: Ipv4Header) -> u64 {
+    h.total_len.to_u64()
+}
+
+/// Parses and validates an IPv4 header (including RFC 1071 header checksum).
+/// The packet payload is `buf[hdr.header_len()..hdr.total_len_u64()]`.
+pub fn parse_ipv4(buf: [u8]) -> Ipv4Header fails { WireError } {
+    if buf.len() < IPV4_MIN_HEADER_LEN { fail .Truncated }
+    let ver_ihl: u8 = buf[0]
+    let version: u8 = ver_ihl >> 4
+    if version != 4 { fail .BadVersion }
+    let ihl_words: u8 = ver_ihl & 0x0F
+    if ihl_words < 5 { fail .BadHeaderLen }
+    let ihl_bytes: u64 = ihl_words.to_u64() * 4
+    if buf.len() < ihl_bytes { fail .Truncated }
+
+    let total_len: u16 = std.bytes.load_u16_be(buf, 2)
+    let total_u64: u64 = total_len.to_u64()
+    if total_u64 < ihl_bytes || total_u64 > buf.len() { fail .BadLength }
+
+    if !verify_checksum(buf[0..ihl_bytes]) { fail .BadChecksum }
+
+    let flags_frag: u16 = std.bytes.load_u16_be(buf, 6)
+    let flags: u8 = (flags_frag >> 13).to_u8()
+    let frag_offset: u16 = flags_frag & 0x1FFF
+    let src = Ipv4Addr.from_bytes(buf[12..16])?
+    let dst = Ipv4Addr.from_bytes(buf[16..20])?
+
+    Ipv4Header {
+        ihl: ihl_bytes.to_u8(),
+        dscp_ecn: buf[1],
+        total_len,
+        ident: std.bytes.load_u16_be(buf, 4),
+        flags,
+        frag_offset,
+        ttl: buf[8],
+        proto: IpProto.from_u8(buf[9]),
+        checksum: std.bytes.load_u16_be(buf, 10),
+        src,
+        dst,
+    }
+}
+
+/// Emits a 20-byte IPv4 header into `dst[0..20]` with computed checksum.
+/// Returns `IPV4_MIN_HEADER_LEN`.
+pub fn emit_ipv4(hdr: Ipv4Header, mut dst: [u8]) -> u64 fails { WireError } {
+    if dst.len() < IPV4_MIN_HEADER_LEN { fail .BufferTooSmall }
+    if hdr.total_len.to_u64() < IPV4_MIN_HEADER_LEN { fail .BadLength }
+    dst[0] = 0x45
+    dst[1] = hdr.dscp_ecn
+    std.bytes.store_u16_be_slice(mut dst, 2, hdr.total_len)
+    std.bytes.store_u16_be_slice(mut dst, 4, hdr.ident)
+    let flags_frag: u16 = ((hdr.flags & 0x07).to_u16() << 13) | (hdr.frag_offset & 0x1FFF)
+    std.bytes.store_u16_be_slice(mut dst, 6, flags_frag)
+    dst[8] = hdr.ttl
+    dst[9] = hdr.proto.to_u8()
+    std.bytes.store_u16_be_slice(mut dst, 10, 0)
+    hdr.src.write_to(mut dst, 12)?
+    hdr.dst.write_to(mut dst, 16)?
+    let csum: u16 = internet_checksum(dst[0..IPV4_MIN_HEADER_LEN])
+    std.bytes.store_u16_be_slice(mut dst, 10, csum)
+    IPV4_MIN_HEADER_LEN
+}

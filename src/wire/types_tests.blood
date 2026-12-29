@@ -1,0 +1,51 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_types_zero_alloc() -> bool fails { WireError } {
+    let mac = MacAddr.new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+    assert mac.is_unicast() && !mac.is_broadcast() && !mac.is_multicast() && !mac.is_zero()
+    assert MacAddr.broadcast().is_broadcast() && MacAddr.broadcast().is_multicast()
+    assert MacAddr.zero().is_zero() && !MacAddr.zero().is_unicast()
+
+    let buf: [u8; 6] = [0; 6]
+    mac.write_to(mut buf, 0)?
+    let parsed: MacAddr = MacAddr.from_bytes(buf)?
+    assert parsed == mac
+
+    let ip = Ipv4Addr.new(192, 168, 1, 42)
+    assert Ipv4Addr.from_u32(ip.to_u32()) == ip
+    assert ip.to_u32() == 0xC0A8_012Au32
+    assert !ip.is_broadcast() && !ip.is_loopback() && !ip.is_multicast() && !ip.is_unspecified()
+    assert Ipv4Addr.loopback().is_loopback()
+    assert Ipv4Addr.broadcast().is_broadcast()
+    assert Ipv4Addr.unspecified().is_unspecified()
+
+    let mcast = Ipv4Addr.new(224, 0, 0, 251)
+    assert mcast.is_multicast()
+    assert mcast.multicast_mac() == MacAddr.new(0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB)
+
+    let cidr: Ipv4Cidr = Ipv4Cidr.new(ip, 24)?
+    assert cidr.netmask() == Ipv4Addr.new(255, 255, 255, 0)
+    assert cidr.network() == Ipv4Addr.new(192, 168, 1, 0)
+    assert cidr.broadcast() == Ipv4Addr.new(192, 168, 1, 255)
+    assert cidr.contains(Ipv4Addr.new(192, 168, 1, 1))
+    assert !cidr.contains(Ipv4Addr.new(192, 168, 2, 1))
+
+    let cidr0: Ipv4Cidr = Ipv4Cidr.new(ip, 0)?
+    assert cidr0.netmask() == Ipv4Addr.unspecified()
+    assert cidr0.contains(Ipv4Addr.new(10, 0, 0, 1))
+
+    let cidr32: Ipv4Cidr = Ipv4Cidr.new(ip, 32)?
+    assert cidr32.netmask() == Ipv4Addr.broadcast()
+    assert cidr32.contains(ip)
+    assert !cidr32.contains(Ipv4Addr.new(192, 168, 1, 43))
+    true
+}
+
+test "wire address types and CIDR math are zero-alloc" {
+    assert check_types_zero_alloc()?
+}
+
+test "Ipv4Cidr rejects invalid prefix lengths" {
+    assert (try Ipv4Cidr.new(Ipv4Addr.new(10, 0, 0, 1), 33)) is .Err(.InvalidPrefixLen)
+}

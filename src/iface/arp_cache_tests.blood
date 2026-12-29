@@ -1,0 +1,49 @@
+namespace blood_net.iface
+
+@budget(max_heap_allocs: 0)
+priv fn check_arp_cache_zero_alloc() -> bool {
+    let cache = ArpCache.with_timeouts(5_000, 1_000)
+    let ip1 = blood_net.wire.Ipv4Addr.new(10, 0, 0, 1)
+    let mac1 = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x01)
+    let mac1_new = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x99)
+
+    assert cache.lookup(ip1, 100) is .None
+    cache.insert(ip1, mac1, 100)
+    assert cache.lookup(ip1, 100) == .Some(mac1)
+    assert cache.lookup(ip1, 5_099) == .Some(mac1)
+    assert cache.lookup(ip1, 5_100) is .None
+
+    // Re-insert updates in place and refreshes TTL
+    cache.insert(ip1, mac1_new, 6_000)
+    assert cache.lookup(ip1, 6_500) == .Some(mac1_new)
+
+    // Rate-limit ARP requests for an unresolved peer
+    let ip2 = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    assert cache.should_request(ip2, 6_000)
+    assert !cache.should_request(ip2, 6_500)
+    assert cache.should_request(ip2, 7_000)
+
+    // Inserting ip2 clears pending rate-limit state
+    cache.insert(ip2, mac1, 7_100)
+    assert cache.should_request(ip2, 7_150)
+
+    // Fill all 16 entries and verify oldest entry eviction
+    let full = ArpCache.with_timeouts(60_000, 1_000)
+    for i in 0u64..16 {
+        let ip = blood_net.wire.Ipv4Addr.new(192, 168, 1, (i + 1).to_u8())
+        let mac = blood_net.wire.MacAddr.new(0x02, 0, 0, 0, 0, (i + 1).to_u8())
+        full.insert(ip, mac, 1_000 + i * 10)
+    }
+    assert full.active_count(2_000) == 16
+
+    let ip17 = blood_net.wire.Ipv4Addr.new(192, 168, 1, 17)
+    let mac17 = blood_net.wire.MacAddr.new(0x02, 0, 0, 0, 0, 17)
+    full.insert(ip17, mac17, 2_000)
+    assert full.lookup(blood_net.wire.Ipv4Addr.new(192, 168, 1, 1), 2_000) is .None
+    assert full.lookup(ip17, 2_000) == .Some(mac17)
+    true
+}
+
+test "ArpCache lookup, TTL expiry, oldest eviction, and request rate-limit are zero-alloc" {
+    assert check_arp_cache_zero_alloc()
+}
