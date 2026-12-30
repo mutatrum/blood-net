@@ -86,6 +86,24 @@ pub fn Interface.has_pending_reply(iface: Interface) -> bool {
     iface.reply_len > 0
 }
 
+/// Applies a `DhcpEvent` (`Configured` or `Deconfigured`) to this interface's IPv4 CIDR and gateway.
+pub fn Interface.apply_dhcp(mut iface: Interface, ev: blood_net.socket.DhcpEvent) {
+    match ev {
+        .NoChange => ()
+        .Configured(cfg) => {
+            iface.config.ip_cidr = cfg.ip_cidr
+            iface.config.gateway = cfg.gateway
+        }
+        .Deconfigured => {
+            iface.config.ip_cidr = blood_net.wire.Ipv4Cidr {
+                addr: blood_net.wire.Ipv4Addr.unspecified(),
+                prefix_len: 0,
+            }
+            iface.config.gateway = .None
+        }
+    }
+}
+
 @overflow(wrap)
 priv fn take_next_ident(mut iface: Interface) -> u16 {
     let id: u16 = iface.next_ip_ident
@@ -191,11 +209,14 @@ priv fn handle_ipv4_rx(
 ) -> bool {
     let .Ok(ip_hdr) = try blood_net.wire.parse_ipv4(pkt) else { return false }
     if ip_hdr.is_fragmented() { return false }
-    if !is_local_or_broadcast_ip(iface.config, ip_hdr.dst) { return false }
+    let unconfigured: bool = iface.config.ip_cidr.addr.is_unspecified()
+    let ip_accepted: bool = is_local_or_broadcast_ip(iface.config, ip_hdr.dst)
+        || (unconfigured && ip_hdr.proto is .Udp)
+    if !ip_accepted { return false }
 
     // Passive ARP cache refresh for on-link Ethernet peers
     if src_mac_opt is .Some(peer_mac) {
-        if iface.config.ip_cidr.contains(ip_hdr.src) {
+        if !unconfigured && iface.config.ip_cidr.contains(ip_hdr.src) {
             iface.arp.insert(ip_hdr.src, peer_mac, now_ms)
         }
     }
@@ -206,6 +227,7 @@ priv fn handle_ipv4_rx(
 
     match ip_hdr.proto {
         .Icmp => {
+            if unconfigured { return false }
             let .Ok(msg) = try blood_net.wire.parse_icmpv4(l4) else { return false }
             if msg is .EchoRequest { ident, seq } && iface.config.respond_icmp_echo {
                 let echo_payload: [u8] = l4[blood_net.wire.ICMPV4_HEADER_LEN..l4.len()]
@@ -224,6 +246,10 @@ priv fn handle_ipv4_rx(
         }
         .Udp => {
             let .Ok(udp_hdr) = try blood_net.wire.parse_udp(ip_hdr.src, ip_hdr.dst, l4) else { return false }
+            // When unconfigured (0.0.0.0), only accept DHCP client port 68 (broadcast or unicast to our MAC)
+            if unconfigured && udp_hdr.dst_port != blood_net.wire.DHCP_CLIENT_PORT {
+                return false
+            }
             let udp_end: u64 = udp_hdr.length.to_u64()
             let payload: [u8] = l4[blood_net.wire.UDP_HEADER_LEN..udp_end]
             let remote = blood_net.wire.IpEndpoint.new(ip_hdr.src, udp_hdr.src_port)

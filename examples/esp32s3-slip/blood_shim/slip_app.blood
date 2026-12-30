@@ -254,8 +254,101 @@ priv fn selftest_slip_loopback() -> bool {
     false
 }
 
-/// On-chip self-test exercising Ethernet/ARP, ICMPv4 ping, UDP loopback, and SLIP framing.
-/// Returns bitmask `0x0F` (15) when all 4 checks pass.
+@inline(never)
+priv fn selftest_dhcp() -> bool {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0xE5, 0x32, 0x53, 0x00, 0x09)
+    let srv_mac = blood_net.wire.MacAddr.new(0x02, 0xE5, 0x32, 0x53, 0x00, 0xFE)
+    let srv_ip = blood_net.wire.Ipv4Addr.new(192, 168, 77, 1)
+    let leased_ip = blood_net.wire.Ipv4Addr.new(192, 168, 77, 42)
+    let .Ok(unspec) = try blood_net.wire.Ipv4Cidr.new(blood_net.wire.Ipv4Addr.unspecified(), 0) else { return false }
+    let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ethernet(our_mac, unspec, .None))
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(1)
+    let .Ok(uh) = try sockets.add_udp(blood_net.socket.UdpSocket.new(576, 2, 576, 2)) else { return false }
+    let .Ok(_) = try sockets.udp_bind(uh, blood_net.wire.DHCP_CLIENT_PORT) else { return false }
+    let dhcp = blood_net.socket.DhcpClient.new(our_mac, 0xE532_0001u32)
+
+    // Discover
+    let _ = dhcp.poll(100, mut sockets, uh)
+    let _ = iface.poll(100, mut drv, mut sockets)
+    let tx_out: [u8; 400] = [0; 400]
+    let .Some(disc_len) = drv.pop_tx(mut tx_out) else { return false }
+    let .Ok(disc) = try blood_net.wire.parse_dhcpv4(tx_out[42..disc_len]) else { return false }
+    if !(disc.message_type is .Discover) { return false }
+
+    // Inject Offer + Ack
+    let dhcp_buf: [u8; 340] = [0; 340]
+    let rx_frame: [u8; 400] = [0; 400]
+    let offer_base = blood_net.wire.DhcpPacket.empty(blood_net.wire.DHCP_OP_REPLY, disc.xid, our_mac, .Offer)
+    let offer_pkt = blood_net.wire.DhcpPacket {
+        your_ip: leased_ip,
+        server_id: .Some(srv_ip),
+        subnet_mask: .Some(blood_net.wire.Ipv4Addr.new(255, 255, 255, 0)),
+        router: .Some(srv_ip),
+        lease_time_s: .Some(120),
+        ..offer_base
+    }
+    let .Ok(on) = try blood_net.wire.emit_dhcpv4(offer_pkt, mut dhcp_buf) else { return false }
+    let ulen: u64 = 8 + on
+    let .Ok(_) = try blood_net.wire.emit_ethernet(
+        blood_net.wire.EthernetHeader { dst: our_mac, src: srv_mac, ether_type: .Ipv4 },
+        mut rx_frame[0..14]
+    ) else { return false }
+    let .Ok(ip_h) = try blood_net.wire.Ipv4Header.new(srv_ip, leased_ip, .Udp, ulen.to_u16(), 1, 64) else { return false }
+    let .Ok(_) = try blood_net.wire.emit_ipv4(ip_h, mut rx_frame[14..34]) else { return false }
+    let .Ok(_) = try blood_net.wire.emit_udp(srv_ip, leased_ip, 67, 68, dhcp_buf[0..on], mut rx_frame[34..34 + ulen]) else { return false }
+    if !drv.inject_rx(rx_frame[0..34 + ulen]) { return false }
+    let _ = iface.poll(150, mut drv, mut sockets)
+    let _ = dhcp.poll(150, mut sockets, uh)
+    let _ = iface.poll(150, mut drv, mut sockets)
+    let .Some(_) = drv.pop_tx(mut tx_out) else { return false }
+
+    // Inject Ack
+    let ack_base = blood_net.wire.DhcpPacket.empty(blood_net.wire.DHCP_OP_REPLY, disc.xid, our_mac, .Ack)
+    let ack_pkt = blood_net.wire.DhcpPacket {
+        your_ip: leased_ip,
+        server_id: .Some(srv_ip),
+        subnet_mask: .Some(blood_net.wire.Ipv4Addr.new(255, 255, 255, 0)),
+        router: .Some(srv_ip),
+        lease_time_s: .Some(120),
+        ..ack_base
+    }
+    let .Ok(an) = try blood_net.wire.emit_dhcpv4(ack_pkt, mut dhcp_buf) else { return false }
+    let a_ulen: u64 = 8 + an
+    let .Ok(aip_h) = try blood_net.wire.Ipv4Header.new(srv_ip, leased_ip, .Udp, a_ulen.to_u16(), 2, 64) else { return false }
+    let .Ok(_) = try blood_net.wire.emit_ipv4(aip_h, mut rx_frame[14..34]) else { return false }
+    let .Ok(_) = try blood_net.wire.emit_udp(srv_ip, leased_ip, 67, 68, dhcp_buf[0..an], mut rx_frame[34..34 + a_ulen]) else { return false }
+    if !drv.inject_rx(rx_frame[0..34 + a_ulen]) { return false }
+    let _ = iface.poll(200, mut drv, mut sockets)
+    let ev = dhcp.poll(200, mut sockets, uh)
+    iface.apply_dhcp(ev)
+    iface.config().ip_cidr.addr == leased_ip && iface.config().gateway == .Some(srv_ip)
+}
+
+@inline(never)
+priv fn selftest_dns() -> bool {
+    let qbuf: [u8; 64] = [0; 64]
+    let .Ok(qlen) = try blood_net.wire.emit_dns_query_a(0xBEEF, b"esp32s3.local", mut qbuf) else { return false }
+    let rbuf: [u8; 96] = [0; 96]
+    let _ = std.slice.copy_bytes(mut rbuf[0..qlen], qbuf[0..qlen])
+    std.bytes.store_u16_be_slice(mut rbuf, 2, 0x8180u16)
+    std.bytes.store_u16_be_slice(mut rbuf, 6, 1)
+    rbuf[qlen] = 0xC0
+    rbuf[qlen + 1] = 12
+    std.bytes.store_u16_be_slice(mut rbuf, qlen + 2, 1)
+    std.bytes.store_u16_be_slice(mut rbuf, qlen + 4, 1)
+    std.bytes.store_u32_be_slice(mut rbuf, qlen + 6, 60)
+    std.bytes.store_u16_be_slice(mut rbuf, qlen + 10, 4)
+    rbuf[qlen + 12] = 10
+    rbuf[qlen + 13] = 0
+    rbuf[qlen + 14] = 0
+    rbuf[qlen + 15] = 99
+    let .Ok(resp) = try blood_net.wire.parse_dns_response(rbuf[0..qlen + 16], 0xBEEF, b"ESP32S3.LOCAL") else { return false }
+    resp.answer_count == 1 && resp.answers[0].addr == blood_net.wire.Ipv4Addr.new(10, 0, 0, 99)
+}
+
+/// On-chip self-test exercising checksum, ARP, UDP loopback, SLIP, DHCPv4 DORA, and DNS.
+/// Returns bitmask `0x3F` (63) when all 6 checks pass.
 @export("blood_net_selftest")
 pub fn blood_net_selftest() -> u32 {
     let mask: u32 = 0
@@ -263,19 +356,35 @@ pub fn blood_net_selftest() -> u32 {
     if selftest_arp() { mask |= 2 }
     if selftest_udp_loopback() { mask |= 4 }
     if selftest_slip_loopback() { mask |= 8 }
+    if selftest_dhcp() { mask |= 16 }
+    if selftest_dns() { mask |= 32 }
     mask
 }
 
-/// Live SLIP network service loop on ESP32-S3 (`10.0.0.2/24`, ICMP ping + UDP echo on port 7000).
+priv fn starts_with_resolve(buf: [u8]) -> bool {
+    if buf.len() <= 8 { return false }
+    buf[0] == 'r' && buf[1] == 'e' && buf[2] == 's' && buf[3] == 'o'
+        && buf[4] == 'l' && buf[5] == 'v' && buf[6] == 'e' && buf[7] == ':'
+}
+
+/// Live SLIP network service loop on ESP32-S3 (`10.0.0.2/24`, ICMP ping, UDP echo on port 7000,
+/// and live `resolve:<domain>` -> RFC 1035 DNS A-record lookup against host `10.0.0.1:53`).
 @export("blood_net_slip_run")
 pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
     let local_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let dns_server = blood_net.wire.Ipv4Addr.new(10, 0, 0, 1)
     let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(local_ip, 24) else { return 1 }
     let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cidr, .None))
     let drv = UsbSlipDriver.new()
-    let sockets = blood_net.socket.SocketSet.new(2)
+    let sockets = blood_net.socket.SocketSet.new(3)
     let .Ok(echo_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(1536, 4, 1536, 4)) else { return 2 }
     let .Ok(_) = try sockets.udp_bind(echo_h, 7000) else { return 3 }
+    let .Ok(dns_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(512, 2, 512, 2)) else { return 4 }
+    let .Ok(_) = try sockets.udp_bind(dns_h, 53001) else { return 5 }
+    let dns = blood_net.socket.DnsClient.new(0x4100)
+
+    let pending_dns: Option<blood_net.socket.DnsQueryHandle> = .None
+    let pending_requester = blood_net.wire.IpEndpoint.new(dns_server, 0)
 
     let rx_chunk: [u8; 256] = [0; 256]
     let tx_chunk: [u8; 256] = [0; 256]
@@ -290,14 +399,61 @@ pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
 
         let now: u64 = EspSlipIo.now_ms()
         let _ = iface.poll(now, mut drv, mut sockets)
+        let _ = dns.poll(now, mut sockets, dns_h)
 
-        // Echo any received UDP datagrams on port 7000 back to sender
+        // Complete pending live DNS lookup and reply to requester on UDP port 7000
+        if pending_dns is .Some(qh) {
+            match dns.query_state(qh) {
+                .Pending => ()
+                .Resolved(resp) => {
+                    let _ = dns.take_result(qh)
+                    pending_dns = .None
+                    if resp.answer_count > 0 {
+                        let ip = resp.answers[0].addr
+                        let reply: [u8; 7] = [
+                            'O', 'K', ':',
+                            ip.octets[0], ip.octets[1], ip.octets[2], ip.octets[3],
+                        ]
+                        match try sockets.udp_send_to(echo_h, pending_requester, reply) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
+                }
+                .Failed(_) => {
+                    let _ = dns.take_result(qh)
+                    pending_dns = .None
+                    match try sockets.udp_send_to(echo_h, pending_requester, b"ERR") {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+            }
+        }
+
+        // Handle UDP port 7000: `resolve:<domain>` triggers live DnsClient query; everything else echoes
         while sockets.udp_can_recv(echo_h) {
             match try sockets.udp_recv_from(echo_h, mut echo_buf) {
                 .Ok(.Some((remote, len))) => {
-                    match try sockets.udp_send_to(echo_h, remote, echo_buf[0..len]) {
-                        .Ok(_) => ()
-                        .Err(_) => break
+                    if starts_with_resolve(echo_buf[0..len]) && pending_dns is .None {
+                        match try dns.start_query(dns_server, echo_buf[8..len], EspSlipIo.now_ms()) {
+                            .Ok(qh) => {
+                                pending_dns = .Some(qh)
+                                pending_requester = remote
+                                let _ = dns.poll(EspSlipIo.now_ms(), mut sockets, dns_h)
+                            }
+                            .Err(_) => {
+                                match try sockets.udp_send_to(echo_h, remote, b"ERR") {
+                                    .Ok(_) => ()
+                                    .Err(_) => break
+                                }
+                            }
+                        }
+                    } else {
+                        match try sockets.udp_send_to(echo_h, remote, echo_buf[0..len]) {
+                            .Ok(_) => ()
+                            .Err(_) => break
+                        }
                     }
                 }
                 .Ok(.None) => break
@@ -305,7 +461,7 @@ pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
             }
         }
 
-        // Flush any queued UDP echo reply immediately
+        // Flush any queued DNS query or UDP reply immediately
         let _ = iface.poll(EspSlipIo.now_ms(), mut drv, mut sockets)
 
         // Write all SLIP-encoded TX bytes out over USB-Serial-JTAG

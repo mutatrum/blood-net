@@ -1,0 +1,251 @@
+/// Zero-allocation minimal DNS A-record client (`blood_net.socket`).
+namespace blood_net.socket
+
+pub const DNS_MAX_QUERIES: u64 = 4
+pub const DNS_RETRY_INTERVAL_MS: u64 = 1_000
+pub const DNS_MAX_ATTEMPTS: u8 = 3
+
+@derive(Copy, Eq, Show)
+pub enum DnsError {
+    InvalidDomain
+    TableFull
+    InvalidHandle
+    Timeout
+    ServerError(blood_net.wire.DnsRcode)
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct DnsQueryHandle {
+    pub index: u64
+    pub generation: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum DnsQueryState {
+    Pending
+    Resolved(blood_net.wire.DnsResponse)
+    Failed(DnsError)
+}
+
+@derive(Copy, Eq)
+priv enum SlotStatus {
+    Free
+    Pending
+    Resolved
+    Failed
+}
+
+priv struct DnsQuerySlot {
+    priv status: SlotStatus
+    priv generation: u64
+    priv tx_id: u16
+    priv server: blood_net.wire.Ipv4Addr
+    priv domain: [u8; 256]
+    priv domain_len: u64
+    priv attempts_left: u8
+    priv next_send_ms: u64
+    priv response: blood_net.wire.DnsResponse
+    priv err: DnsError
+}
+
+priv fn empty_dns_response() -> blood_net.wire.DnsResponse {
+    let e = blood_net.wire.DnsAnswer.empty()
+    blood_net.wire.DnsResponse {
+        id: 0,
+        rcode: .NoError,
+        truncated: false,
+        answers: [e, e, e, e],
+        answer_count: 0,
+    }
+}
+
+priv fn empty_dns_slot() -> DnsQuerySlot {
+    DnsQuerySlot {
+        status: .Free,
+        generation: 1,
+        tx_id: 0,
+        server: blood_net.wire.Ipv4Addr.unspecified(),
+        domain: [0; 256],
+        domain_len: 0,
+        attempts_left: 0,
+        next_send_ms: 0,
+        response: empty_dns_response(),
+        err: .Timeout,
+    }
+}
+
+/// Fixed-capacity DNS A-record client (up to 4 concurrent queries, zero heap allocations).
+/// Rides on a caller-owned `UdpSocket` bound to an ephemeral port in `SocketSet`.
+pub struct DnsClient {
+    priv slots: [DnsQuerySlot; 4]
+    priv next_tx_id: u16
+    priv retry_interval_ms: u64
+    priv max_attempts: u8
+}
+
+/// Creates a `DnsClient` seeded with caller-supplied `initial_tx_id`.
+pub fn DnsClient.new(initial_tx_id: u16) -> DnsClient {
+    DnsClient.with_retry(initial_tx_id, DNS_RETRY_INTERVAL_MS, DNS_MAX_ATTEMPTS)
+}
+
+pub fn DnsClient.with_retry(initial_tx_id: u16, retry_interval_ms: u64, max_attempts: u8) -> DnsClient {
+    DnsClient {
+        slots: [
+            empty_dns_slot(),
+            empty_dns_slot(),
+            empty_dns_slot(),
+            empty_dns_slot(),
+        ],
+        next_tx_id: if initial_tx_id == 0 { 1 } else { initial_tx_id },
+        retry_interval_ms,
+        max_attempts: if max_attempts == 0 { 1 } else { max_attempts },
+    }
+}
+
+@overflow(wrap)
+priv fn alloc_tx_id(mut c: DnsClient) -> u16 {
+    let id: u16 = c.next_tx_id
+    c.next_tx_id = id + 1
+    if c.next_tx_id == 0 { c.next_tx_id = 1 }
+    id
+}
+
+/// Enqueues an A-record DNS lookup for `domain` against `server` starting at `now_ms`.
+pub fn DnsClient.start_query(
+    mut c: DnsClient,
+    server: blood_net.wire.Ipv4Addr,
+    domain: [u8],
+    now_ms: u64
+) -> DnsQueryHandle fails { DnsError } {
+    if !blood_net.wire.dns_domain_valid(domain) || domain.len() > 256 {
+        fail .InvalidDomain
+    }
+    for i in 0u64..DNS_MAX_QUERIES {
+        if c.slots[i].status is .Free {
+            let tx_id: u16 = alloc_tx_id(mut c)
+            let gen: u64 = c.slots[i].generation
+            let n: u64 = domain.len()
+            let _ = std.slice.copy_bytes(mut c.slots[i].domain[0..n], domain)
+            c.slots[i].status = .Pending
+            c.slots[i].tx_id = tx_id
+            c.slots[i].server = server
+            c.slots[i].domain_len = n
+            c.slots[i].attempts_left = c.max_attempts
+            c.slots[i].next_send_ms = now_ms
+            c.slots[i].response = empty_dns_response()
+            c.slots[i].err = .Timeout
+            return DnsQueryHandle { index: i, generation: gen }
+        }
+    }
+    fail .TableFull
+}
+
+/// Inspects the current state of `handle` without freeing its slot.
+pub fn DnsClient.query_state(c: DnsClient, handle: DnsQueryHandle) -> DnsQueryState {
+    if handle.index >= DNS_MAX_QUERIES || c.slots[handle.index].generation != handle.generation {
+        return .Failed(.InvalidHandle)
+    }
+    match c.slots[handle.index].status {
+        .Free => .Failed(.InvalidHandle)
+        .Pending => .Pending
+        .Resolved => .Resolved(c.slots[handle.index].response)
+        .Failed => .Failed(c.slots[handle.index].err)
+    }
+}
+
+/// Returns the state of `handle`, freeing the query slot if it is `Resolved` or `Failed`.
+pub fn DnsClient.take_result(mut c: DnsClient, handle: DnsQueryHandle) -> DnsQueryState {
+    let st: DnsQueryState = c.query_state(handle)
+    if !(st is .Pending) && handle.index < DNS_MAX_QUERIES && c.slots[handle.index].generation == handle.generation {
+        c.slots[handle.index].status = .Free
+        c.slots[handle.index].generation += 1
+    }
+    st
+}
+
+/// Cancels an in-flight or completed query and releases its slot.
+pub fn DnsClient.cancel(mut c: DnsClient, handle: DnsQueryHandle) {
+    if handle.index < DNS_MAX_QUERIES && c.slots[handle.index].generation == handle.generation {
+        c.slots[handle.index].status = .Free
+        c.slots[handle.index].generation += 1
+    }
+}
+
+/// Drives DNS query transmission, retry timers, and response matching at `now_ms`.
+/// Returns `true` if any query changed state or transmitted a packet. Zero heap allocations.
+pub fn DnsClient.poll(
+    mut c: DnsClient,
+    now_ms: u64,
+    mut sockets: SocketSet,
+    udp_handle: SocketHandle
+) -> bool {
+    let changed: bool = false
+
+    // 1. Drain inbound UDP DNS responses and match both tx_id and question domain
+    let rx_buf: [u8; 512] = [0; 512]
+    while sockets.udp_can_recv(udp_handle) {
+        let res = try sockets.udp_recv_from(udp_handle, mut rx_buf)
+        let .Ok(.Some((remote, n))) = res else { break }
+        if n < blood_net.wire.DNS_HEADER_LEN { continue }
+        let resp_id: u16 = std.bytes.load_u16_be(rx_buf[0..n], 0)
+
+        for i in 0u64..DNS_MAX_QUERIES {
+            if c.slots[i].status is .Pending
+                && c.slots[i].tx_id == resp_id
+                && c.slots[i].server == remote.addr {
+                let dlen: u64 = c.slots[i].domain_len
+                let expected_dom: [u8] = c.slots[i].domain[0..dlen]
+                let .Ok(parsed) = try blood_net.wire.parse_dns_response(rx_buf[0..n], resp_id, expected_dom) else {
+                    continue
+                }
+                if parsed.rcode is .NoError {
+                    c.slots[i].response = parsed
+                    c.slots[i].status = .Resolved
+                } else {
+                    c.slots[i].err = .ServerError(parsed.rcode)
+                    c.slots[i].status = .Failed
+                }
+                changed = true
+                break
+            }
+        }
+    }
+
+    // 2. Transmit initial/retry queries or fail timed-out slots
+    let tx_buf: [u8; 320] = [0; 320]
+    for i in 0u64..DNS_MAX_QUERIES {
+        if !(c.slots[i].status is .Pending) { continue }
+        if now_ms < c.slots[i].next_send_ms { continue }
+
+        if c.slots[i].attempts_left == 0 {
+            c.slots[i].err = .Timeout
+            c.slots[i].status = .Failed
+            changed = true
+            continue
+        }
+
+        let dlen: u64 = c.slots[i].domain_len
+        let .Ok(qlen) = try blood_net.wire.emit_dns_query_a(
+            c.slots[i].tx_id,
+            c.slots[i].domain[0..dlen],
+            mut tx_buf
+        ) else {
+            c.slots[i].err = .InvalidDomain
+            c.slots[i].status = .Failed
+            changed = true
+            continue
+        }
+
+        let dst = blood_net.wire.IpEndpoint.new(c.slots[i].server, blood_net.wire.DNS_PORT)
+        match try sockets.udp_send_to(udp_handle, dst, tx_buf[0..qlen]) {
+            .Ok(_) => {
+                c.slots[i].attempts_left -= 1
+                c.slots[i].next_send_ms = now_ms + c.retry_interval_ms
+                changed = true
+            }
+            .Err(_) => ()
+        }
+    }
+
+    changed
+}

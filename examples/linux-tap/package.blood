@@ -1,0 +1,24 @@
+/// Linux TAP (`/dev/net/tun` `IFF_TAP`) live kernel interop harness for `blood_net`.
+Package {
+    name: "blood_net_tap"
+    version: "0.1.0"
+    entry: "blood_net_tap.main"
+    src: "."
+    caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "blood_net", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_tap_open",
+            "blood_tap_read",
+            "blood_tap_write",
+            "blood_tap_poll",
+            "blood_tap_close",
+            "blood_tap_now_ms",
+        ]
+        linux: Link {
+            c_sources: ["tap_shim.c"]
+        }
+    }
+}

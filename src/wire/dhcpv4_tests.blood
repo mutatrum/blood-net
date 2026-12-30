@@ -1,0 +1,73 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_dhcp_roundtrip_zero_alloc() -> bool fails { WireError } {
+    let mac = MacAddr.new(0x02, 0x11, 0x22, 0x33, 0x44, 0x55)
+    let mut_pkt = DhcpPacket.empty(DHCP_OP_REPLY, 0x1234_5678u32, mac, .Offer)
+    let offer = DhcpPacket {
+        your_ip: Ipv4Addr.new(192, 168, 1, 50),
+        server_id: .Some(Ipv4Addr.new(192, 168, 1, 1)),
+        subnet_mask: .Some(Ipv4Addr.new(255, 255, 255, 0)),
+        router: .Some(Ipv4Addr.new(192, 168, 1, 1)),
+        dns_servers: [
+            Ipv4Addr.new(1, 1, 1, 1),
+            Ipv4Addr.new(8, 8, 8, 8),
+            Ipv4Addr.unspecified(),
+        ],
+        dns_count: 2,
+        lease_time_s: .Some(3600),
+        renewal_t1_s: .Some(1800),
+        rebinding_t2_s: .Some(3150),
+        ..mut_pkt
+    }
+    let buf: [u8; 320] = [0; 320]
+    let n: u64 = emit_dhcpv4(offer, mut buf)?
+    assert n >= DHCP_MIN_PACKET_LEN
+
+    let parsed = parse_dhcpv4(buf[0..n])?
+    assert parsed.op == DHCP_OP_REPLY
+    assert parsed.xid == 0x1234_5678u32
+    assert parsed.client_mac == mac
+    assert parsed.message_type == DhcpMessageType.Offer
+    assert parsed.your_ip == Ipv4Addr.new(192, 168, 1, 50)
+    assert parsed.server_id == .Some(Ipv4Addr.new(192, 168, 1, 1))
+    assert parsed.subnet_mask == .Some(Ipv4Addr.new(255, 255, 255, 0))
+    assert parsed.router == .Some(Ipv4Addr.new(192, 168, 1, 1))
+    assert parsed.dns_count == 2
+    assert parsed.dns_servers[0] == Ipv4Addr.new(1, 1, 1, 1)
+    assert parsed.dns_servers[1] == Ipv4Addr.new(8, 8, 8, 8)
+    assert parsed.lease_time_s == .Some(3600)
+    assert parsed.renewal_t1_s == .Some(1800)
+    assert parsed.rebinding_t2_s == .Some(3150)
+
+    // Verify Ipv4Cidr.from_mask
+    let cidr = Ipv4Cidr.from_mask(parsed.your_ip, Ipv4Addr.new(255, 255, 255, 0))?
+    assert cidr.prefix_len == 24
+    true
+}
+
+test "DHCPv4 emit and parse roundtrip is zero-alloc" {
+    assert check_dhcp_roundtrip_zero_alloc()?
+}
+
+test "DHCPv4 rejects bad magic cookie, truncated option TLV, and non-contiguous subnet mask" {
+    let mac = MacAddr.new(0x02, 0, 0, 0, 0, 1)
+    let disc = DhcpPacket.empty(DHCP_OP_REQUEST, 42, mac, .Discover)
+    let buf: [u8; 320] = [0; 320]
+    let n = emit_dhcpv4(disc, mut buf)?
+
+    // Corrupt magic cookie
+    buf[236] = 0x00
+    assert (try parse_dhcpv4(buf[0..n])) is .Err(.InvalidPayload)
+    buf[236] = 0x63
+
+    // Truncated option length past buffer end
+    let trunc: [u8; 244] = [0; 244]
+    let _ = std.slice.copy_bytes(mut trunc, buf[0..244])
+    trunc[240] = DHCP_OPT_SUBNET_MASK
+    trunc[241] = 4 // claims 4 bytes, only 2 bytes remain
+    assert (try parse_dhcpv4(trunc)) is .Err(.Truncated)
+
+    // Non-contiguous subnet mask rejected by Ipv4Cidr.from_mask
+    assert (try Ipv4Cidr.from_mask(Ipv4Addr.new(10, 0, 0, 1), Ipv4Addr.new(255, 0, 255, 0))) is .Err(.InvalidPrefixLen)
+}

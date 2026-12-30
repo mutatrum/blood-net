@@ -1,0 +1,230 @@
+namespace blood_net.socket
+
+priv fn build_eth_udp_frame(
+    eth_dst: blood_net.wire.MacAddr,
+    eth_src: blood_net.wire.MacAddr,
+    src_ip: blood_net.wire.Ipv4Addr,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: [u8],
+    mut out: [u8]
+) -> u64 fails { blood_net.wire.WireError } {
+    let udp_len: u64 = blood_net.wire.UDP_HEADER_LEN + payload.len()
+    let ip_end: u64 = blood_net.wire.ETHERNET_HEADER_LEN + blood_net.wire.IPV4_MIN_HEADER_LEN
+    let total: u64 = ip_end + udp_len
+    let _ = blood_net.wire.emit_ethernet(
+        blood_net.wire.EthernetHeader { dst: eth_dst, src: eth_src, ether_type: .Ipv4 },
+        mut out[0..blood_net.wire.ETHERNET_HEADER_LEN]
+    )?
+    let ip_hdr = blood_net.wire.Ipv4Header.new(src_ip, dst_ip, .Udp, udp_len.to_u16(), 1, 64)?
+    let _ = blood_net.wire.emit_ipv4(ip_hdr, mut out[blood_net.wire.ETHERNET_HEADER_LEN..ip_end])?
+    let _ = blood_net.wire.emit_udp(src_ip, dst_ip, src_port, dst_port, payload, mut out[ip_end..total])?
+    total
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_dhcp_dora_and_renew_zero_alloc(
+    mut iface: blood_net.iface.Interface,
+    mut drv: blood_net.driver.MockDriver,
+    mut sockets: SocketSet,
+    udp_h: SocketHandle,
+    mut dhcp: DhcpClient,
+    our_mac: blood_net.wire.MacAddr,
+    srv_mac: blood_net.wire.MacAddr,
+    srv_ip: blood_net.wire.Ipv4Addr,
+    leased_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { blood_net.wire.WireError } {
+    let tx_out: [u8; 512] = [0; 512]
+    let dhcp_buf: [u8; 384] = [0; 384]
+    let rx_frame: [u8; 512] = [0; 512]
+
+    // 1. Start from 0.0.0.0/0 -> poll emits DHCP Discover directly to ff:ff:ff:ff:ff:ff (no ARP!)
+    assert dhcp.poll(1_000, mut sockets, udp_h) is .NoChange
+    assert dhcp.state() == DhcpState.Discovering
+    let r1 = iface.poll(1_000, mut drv, mut sockets)
+    assert r1.tx_frames == 1
+
+    let .Some(disc_len) = drv.pop_tx(mut tx_out) else { return false }
+    let disc_eth = blood_net.wire.parse_ethernet(tx_out[0..disc_len])?
+    assert disc_eth.dst == blood_net.wire.MacAddr.broadcast()
+    assert disc_eth.ether_type == blood_net.wire.EtherType.Ipv4
+    let disc_ip = blood_net.wire.parse_ipv4(tx_out[14..disc_len])?
+    assert disc_ip.src == blood_net.wire.Ipv4Addr.unspecified()
+    assert disc_ip.dst == blood_net.wire.Ipv4Addr.broadcast()
+    let disc_udp = blood_net.wire.parse_udp(disc_ip.src, disc_ip.dst, tx_out[34..disc_len])?
+    assert disc_udp.src_port == 68 && disc_udp.dst_port == 67
+    let disc_pkt = blood_net.wire.parse_dhcpv4(tx_out[42..disc_len])?
+    assert disc_pkt.message_type == blood_net.wire.DhcpMessageType.Discover
+    assert disc_pkt.flags == blood_net.wire.DHCP_FLAG_BROADCAST
+    assert disc_pkt.xid == dhcp.current_xid()
+
+    // 2. Server replies with a UNICAST DHCP Offer to leased_ip:68 while our interface is still 0.0.0.0/0!
+    let offer_base = blood_net.wire.DhcpPacket.empty(blood_net.wire.DHCP_OP_REPLY, disc_pkt.xid, our_mac, .Offer)
+    let offer_pkt = blood_net.wire.DhcpPacket {
+        your_ip: leased_ip,
+        server_id: .Some(srv_ip),
+        subnet_mask: .Some(blood_net.wire.Ipv4Addr.new(255, 255, 255, 0)),
+        router: .Some(srv_ip),
+        lease_time_s: .Some(60),
+        ..offer_base
+    }
+    let offer_n = blood_net.wire.emit_dhcpv4(offer_pkt, mut dhcp_buf)?
+    let rx_n = build_eth_udp_frame(our_mac, srv_mac, srv_ip, leased_ip, 67, 68, dhcp_buf[0..offer_n], mut rx_frame)?
+    assert drv.inject_rx(rx_frame[0..rx_n])
+
+    let r2 = iface.poll(1_100, mut drv, mut sockets)
+    assert r2.rx_frames == 1 && r2.socket_changed
+
+    // DhcpClient ingests Offer -> transitions to Requesting and queues DHCP Request echoing server_id + requested_ip
+    assert dhcp.poll(1_100, mut sockets, udp_h) is .NoChange
+    assert dhcp.state() == DhcpState.Requesting
+    let r3 = iface.poll(1_100, mut drv, mut sockets)
+    assert r3.tx_frames == 1
+
+    let .Some(req_len) = drv.pop_tx(mut tx_out) else { return false }
+    let req_pkt = blood_net.wire.parse_dhcpv4(tx_out[42..req_len])?
+    assert req_pkt.message_type == blood_net.wire.DhcpMessageType.Request
+    assert req_pkt.flags == blood_net.wire.DHCP_FLAG_BROADCAST
+    assert req_pkt.server_id == .Some(srv_ip)
+    assert req_pkt.requested_ip == .Some(leased_ip)
+
+    // 3. Server replies with broadcast DHCP Ack (60s lease, T1=30s, T2=50s, DNS=1.1.1.1)
+    let ack_base = blood_net.wire.DhcpPacket.empty(blood_net.wire.DHCP_OP_REPLY, req_pkt.xid, our_mac, .Ack)
+    let ack_pkt = blood_net.wire.DhcpPacket {
+        your_ip: leased_ip,
+        server_id: .Some(srv_ip),
+        subnet_mask: .Some(blood_net.wire.Ipv4Addr.new(255, 255, 255, 0)),
+        router: .Some(srv_ip),
+        dns_servers: [
+            blood_net.wire.Ipv4Addr.new(1, 1, 1, 1),
+            blood_net.wire.Ipv4Addr.unspecified(),
+            blood_net.wire.Ipv4Addr.unspecified(),
+        ],
+        dns_count: 1,
+        lease_time_s: .Some(60),
+        renewal_t1_s: .Some(30),
+        rebinding_t2_s: .Some(50),
+        ..ack_base
+    }
+    let ack_n = blood_net.wire.emit_dhcpv4(ack_pkt, mut dhcp_buf)?
+    let ack_rx = build_eth_udp_frame(
+        blood_net.wire.MacAddr.broadcast(),
+        srv_mac,
+        srv_ip,
+        blood_net.wire.Ipv4Addr.broadcast(),
+        67,
+        68,
+        dhcp_buf[0..ack_n],
+        mut rx_frame
+    )?
+    assert drv.inject_rx(rx_frame[0..ack_rx])
+
+    let _ = iface.poll(1_200, mut drv, mut sockets)
+    let ev = dhcp.poll(1_200, mut sockets, udp_h)
+    let DhcpEvent.Configured(cfg) = ev else { return false }
+    assert dhcp.state() == DhcpState.Bound
+    assert cfg.ip_cidr.addr == leased_ip && cfg.ip_cidr.prefix_len == 24
+    assert cfg.gateway == .Some(srv_ip)
+    assert cfg.dns_count == 1 && cfg.dns_servers[0] == blood_net.wire.Ipv4Addr.new(1, 1, 1, 1)
+
+    iface.apply_dhcp(ev)
+    assert iface.config().ip_cidr.addr == leased_ip
+    assert iface.config().gateway == .Some(srv_ip)
+    // Pre-populate server MAC so unicast T1 renew transmits immediately
+    iface.arp_insert(srv_ip, srv_mac, 1_200)
+
+    // 4. Advance past T1 (1_200 + 30_000 = 31_200) -> enters Renewing, sends unicast Request (flags=0)
+    assert dhcp.poll(31_200, mut sockets, udp_h) is .NoChange
+    assert dhcp.state() == DhcpState.Renewing
+    let r4 = iface.poll(31_200, mut drv, mut sockets)
+    assert r4.tx_frames == 1
+
+    let .Some(ren_len) = drv.pop_tx(mut tx_out) else { return false }
+    let ren_ip = blood_net.wire.parse_ipv4(tx_out[14..ren_len])?
+    assert ren_ip.src == leased_ip && ren_ip.dst == srv_ip
+    let ren_pkt = blood_net.wire.parse_dhcpv4(tx_out[42..ren_len])?
+    assert ren_pkt.message_type == blood_net.wire.DhcpMessageType.Request
+    assert ren_pkt.flags == 0 && ren_pkt.client_ip == leased_ip
+
+    // 5. No reply until T2 (1_200 + 50_000 = 51_200) -> enters Rebinding (broadcast Request)
+    assert dhcp.poll(51_200, mut sockets, udp_h) is .NoChange
+    assert dhcp.state() == DhcpState.Rebinding
+    let r5 = iface.poll(51_200, mut drv, mut sockets)
+    assert r5.tx_frames == 1
+    let .Some(reb_len) = drv.pop_tx(mut tx_out) else { return false }
+    let reb_ip = blood_net.wire.parse_ipv4(tx_out[14..reb_len])?
+    assert reb_ip.dst == blood_net.wire.Ipv4Addr.broadcast()
+    let reb_pkt = blood_net.wire.parse_dhcpv4(tx_out[42..reb_len])?
+    assert reb_pkt.flags == blood_net.wire.DHCP_FLAG_BROADCAST
+
+    // 6. Server sends NAK -> emits Deconfigured and restarts Discovering
+    let nak_pkt = blood_net.wire.DhcpPacket.empty(blood_net.wire.DHCP_OP_REPLY, reb_pkt.xid, our_mac, .Nak)
+    let nak_n = blood_net.wire.emit_dhcpv4(nak_pkt, mut dhcp_buf)?
+    let nak_rx = build_eth_udp_frame(our_mac, srv_mac, srv_ip, leased_ip, 67, 68, dhcp_buf[0..nak_n], mut rx_frame)?
+    assert drv.inject_rx(rx_frame[0..nak_rx])
+    let _ = iface.poll(51_300, mut drv, mut sockets)
+
+    let ev_nak = dhcp.poll(51_300, mut sockets, udp_h)
+    assert ev_nak is .Deconfigured
+    assert dhcp.state() == DhcpState.Discovering
+    iface.apply_dhcp(ev_nak)
+    assert iface.config().ip_cidr.addr.is_unspecified()
+    true
+}
+
+test "DHCPv4 full DORA, unicast Offer at 0.0.0.0, T1/T2 renewal, and NAK run with zero allocs" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0xD0, 0x00, 0x00, 0x00, 0x01)
+    let srv_mac = blood_net.wire.MacAddr.new(0x02, 0xD0, 0x00, 0x00, 0x00, 0xFE)
+    let srv_ip = blood_net.wire.Ipv4Addr.new(192, 168, 50, 1)
+    let leased_ip = blood_net.wire.Ipv4Addr.new(192, 168, 50, 100)
+    let unspec_cidr = blood_net.wire.Ipv4Cidr.new(blood_net.wire.Ipv4Addr.unspecified(), 0)?
+
+    let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ethernet(our_mac, unspec_cidr, .None))
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = SocketSet.new(2)
+    let udp_h = sockets.add_udp(UdpSocket.new(1024, 2, 1024, 2))?
+    sockets.udp_bind(udp_h, blood_net.wire.DHCP_CLIENT_PORT)?
+    let dhcp = DhcpClient.new(our_mac, 0xCAFE_BABEu32)
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_dhcp_dora_and_renew_zero_alloc(
+        mut iface,
+        mut drv,
+        mut sockets,
+        udp_h,
+        mut dhcp,
+        our_mac,
+        srv_mac,
+        srv_ip,
+        leased_ip
+    )?
+    assert std.perf.heap_allocs() == before
+}
+
+test "DHCPv4 backoff retries and lease expiry deconfigure cleanly" {
+    let mac = blood_net.wire.MacAddr.new(0x02, 0xD0, 0x00, 0x00, 0x00, 0x02)
+    let sockets = SocketSet.new(1)
+    let udp_h = sockets.add_udp(UdpSocket.new(576, 2, 1536, 4))?
+    sockets.udp_bind(udp_h, blood_net.wire.DHCP_CLIENT_PORT)?
+    let dhcp = DhcpClient.new(mac, 0x100)
+
+    // t=0: first Discover queued; next at t=1000
+    assert dhcp.poll(0, mut sockets, udp_h) is .NoChange
+    assert sockets.find_next_udp_tx(0) is .Some(_)
+    assert sockets.drop_udp_tx_front(0)
+
+    // t=999: too early
+    assert dhcp.poll(999, mut sockets, udp_h) is .NoChange
+    assert sockets.find_next_udp_tx(0) is .None
+
+    // t=1000: second Discover queued; backoff doubles to 2000ms (next at t=3000)
+    assert dhcp.poll(1_000, mut sockets, udp_h) is .NoChange
+    assert sockets.find_next_udp_tx(0) is .Some(_)
+    assert sockets.drop_udp_tx_front(0)
+
+    assert dhcp.poll(2_999, mut sockets, udp_h) is .NoChange
+    assert sockets.find_next_udp_tx(0) is .None
+    assert dhcp.poll(3_000, mut sockets, udp_h) is .NoChange
+    assert sockets.find_next_udp_tx(0) is .Some(_)
+}

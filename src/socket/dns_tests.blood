@@ -1,0 +1,151 @@
+namespace blood_net.socket
+
+priv fn build_dns_a_reply(
+    query: [u8],
+    rcode: u8,
+    ip: Option<blood_net.wire.Ipv4Addr>,
+    ttl_s: u32,
+    mut out: [u8]
+) -> u64 {
+    let qlen: u64 = query.len()
+    let _ = std.slice.copy_bytes(mut out[0..qlen], query)
+    let flags: u16 = 0x8180u16 | (rcode & 0x0F).to_u16()
+    std.bytes.store_u16_be_slice(mut out, 2, flags)
+    match ip {
+        .None => {
+            std.bytes.store_u16_be_slice(mut out, 6, 0)
+            qlen
+        }
+        .Some(addr) => {
+            std.bytes.store_u16_be_slice(mut out, 6, 1)
+            out[qlen] = 0xC0
+            out[qlen + 1] = 12
+            std.bytes.store_u16_be_slice(mut out, qlen + 2, blood_net.wire.DNS_TYPE_A)
+            std.bytes.store_u16_be_slice(mut out, qlen + 4, blood_net.wire.DNS_CLASS_IN)
+            std.bytes.store_u32_be_slice(mut out, qlen + 6, ttl_s)
+            std.bytes.store_u16_be_slice(mut out, qlen + 10, 4)
+            out[qlen + 12] = addr.octets[0]
+            out[qlen + 13] = addr.octets[1]
+            out[qlen + 14] = addr.octets[2]
+            out[qlen + 15] = addr.octets[3]
+            qlen + 16
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_dns_query_zero_alloc(
+    mut iface: blood_net.iface.Interface,
+    mut drv: blood_net.driver.MockDriver,
+    mut sockets: SocketSet,
+    udp_h: SocketHandle,
+    mut dns: DnsClient,
+    our_ip: blood_net.wire.Ipv4Addr,
+    dns_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { blood_net.wire.WireError, DnsError } {
+    let qh = dns.start_query(dns_ip, b"blood-lang.org", 1_000)?
+    assert dns.query_state(qh) is .Pending
+
+    // Poll DNS -> queues UDP query; poll Interface -> emits raw IPv4 UDP packet over Medium.Ip
+    assert dns.poll(1_000, mut sockets, udp_h)
+    let r1 = iface.poll(1_000, mut drv, mut sockets)
+    assert r1.tx_frames == 1
+
+    let tx_out: [u8; 256] = [0; 256]
+    let .Some(tx_len) = drv.pop_tx(mut tx_out) else { return false }
+    let ip = blood_net.wire.parse_ipv4(tx_out[0..tx_len])?
+    assert ip.src == our_ip && ip.dst == dns_ip && ip.proto == blood_net.wire.IpProto.Udp
+    let udp = blood_net.wire.parse_udp(ip.src, ip.dst, tx_out[20..tx_len])?
+    assert udp.dst_port == blood_net.wire.DNS_PORT
+    let query_bytes: [u8] = tx_out[28..tx_len]
+    let sent_id: u16 = std.bytes.load_u16_be(query_bytes, 0)
+    assert sent_id == 0x5000
+
+    // Inject a forged reply with wrong tx_id -> must be ignored!
+    let dns_rep: [u8; 256] = [0; 256]
+    let rep_len: u64 = build_dns_a_reply(
+        query_bytes,
+        0,
+        .Some(blood_net.wire.Ipv4Addr.new(1, 2, 3, 4)),
+        300,
+        mut dns_rep
+    )
+    std.bytes.store_u16_be_slice(mut dns_rep, 0, 0x9999)
+    let rx_pkt: [u8; 256] = [0; 256]
+    let udp_len: u64 = blood_net.wire.UDP_HEADER_LEN + rep_len
+    let rep_ip_hdr = blood_net.wire.Ipv4Header.new(dns_ip, our_ip, .Udp, udp_len.to_u16(), 2, 64)?
+    let _ = blood_net.wire.emit_ipv4(rep_ip_hdr, mut rx_pkt[0..20])?
+    let _ = blood_net.wire.emit_udp(dns_ip, our_ip, 53, udp.src_port, dns_rep[0..rep_len], mut rx_pkt[20..20 + udp_len])?
+    assert drv.inject_rx(rx_pkt[0..20 + udp_len])
+    let _ = iface.poll(1_050, mut drv, mut sockets)
+    assert !dns.poll(1_050, mut sockets, udp_h)
+    assert dns.query_state(qh) is .Pending
+
+    // Inject genuine reply with matching tx_id and question
+    std.bytes.store_u16_be_slice(mut dns_rep, 0, sent_id)
+    let _ = blood_net.wire.emit_udp(dns_ip, our_ip, 53, udp.src_port, dns_rep[0..rep_len], mut rx_pkt[20..20 + udp_len])?
+    assert drv.inject_rx(rx_pkt[0..20 + udp_len])
+    let _ = iface.poll(1_100, mut drv, mut sockets)
+    assert dns.poll(1_100, mut sockets, udp_h)
+
+    let DnsQueryState.Resolved(ans) = dns.take_result(qh) else { return false }
+    assert ans.answer_count == 1
+    assert ans.answers[0].addr == blood_net.wire.Ipv4Addr.new(1, 2, 3, 4)
+    assert ans.answers[0].ttl_s == 300
+    // Stale handle rejected after take_result frees slot
+    assert dns.query_state(qh) is .Failed(.InvalidHandle)
+    true
+}
+
+test "DNS A-record resolution through Interface.poll ignores forged tx_id and allocates nothing" {
+    let our_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let dns_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 53)
+    let cidr = blood_net.wire.Ipv4Cidr.new(our_ip, 24)?
+    let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cidr, .None))
+    let drv = blood_net.driver.MockDriver.ip(1500)
+    let sockets = SocketSet.new(1)
+    let udp_h = sockets.add_udp(UdpSocket.new(512, 2, 512, 2))?
+    sockets.udp_bind(udp_h, 53000)?
+    let dns = DnsClient.new(0x5000)
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_dns_query_zero_alloc(mut iface, mut drv, mut sockets, udp_h, mut dns, our_ip, dns_ip)?
+    assert std.perf.heap_allocs() == before
+}
+
+test "DNS client handles NXDOMAIN and timeout after retries" {
+    let dns_ip = blood_net.wire.Ipv4Addr.new(8, 8, 8, 8)
+    let sockets = SocketSet.new(1)
+    let udp_h = sockets.add_udp(UdpSocket.new(512, 2, 512, 4))?
+    sockets.udp_bind(udp_h, 54000)?
+    let dns = DnsClient.with_retry(0x7001, 500, 2)
+
+    // 1. Query that gets NXDOMAIN
+    let h1 = dns.start_query(dns_ip, b"missing.example", 0)?
+    assert dns.poll(0, mut sockets, udp_h)
+    let q_out: [u8; 128] = [0; 128]
+    let .Some(qlen) = sockets.peek_udp_tx_payload(0, mut q_out) else { assert false; return }
+    assert sockets.drop_udp_tx_front(0)
+
+    let rep: [u8; 128] = [0; 128]
+    let rlen = build_dns_a_reply(q_out[0..qlen], 3, .None, 0, mut rep) // RCODE 3 = NameError
+    assert sockets.deliver_udp(
+        blood_net.wire.Ipv4Addr.new(10, 0, 0, 2),
+        54000,
+        blood_net.wire.IpEndpoint.new(dns_ip, 53),
+        rep[0..rlen]
+    )
+    assert dns.poll(50, mut sockets, udp_h)
+    assert dns.take_result(h1) is .Failed(.ServerError(.NameError))
+
+    // 2. Query that times out after 2 attempts
+    let h2 = dns.start_query(dns_ip, b"slow.example", 1_000)?
+    assert dns.poll(1_000, mut sockets, udp_h) // attempt 1
+    assert sockets.drop_udp_tx_front(0)
+    assert !dns.poll(1_400, mut sockets, udp_h) // waiting
+    assert dns.poll(1_500, mut sockets, udp_h) // attempt 2
+    assert sockets.drop_udp_tx_front(0)
+    assert dns.query_state(h2) is .Pending
+    assert dns.poll(2_000, mut sockets, udp_h) // timed out
+    assert dns.take_result(h2) is .Failed(.Timeout)
+}

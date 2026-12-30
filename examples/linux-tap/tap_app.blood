@@ -1,0 +1,243 @@
+/// Linux TAP (`Medium.Ethernet`) live interop app running `blood_net` against the Linux kernel stack.
+namespace blood_net_tap
+
+extern service TapIo {
+    fn open(name: [u8]) -> i32 = "blood_tap_open";
+    fn read_frame(fd: i32, mut dst: [u8]) -> i64 = "blood_tap_read";
+    fn write_frame(fd: i32, src: [u8]) -> i64 = "blood_tap_write";
+    fn poll_wait(fd: i32, timeout_ms: i32) -> i32 = "blood_tap_poll";
+    fn close_fd(fd: i32) = "blood_tap_close";
+    fn now_ms() -> u64 = "blood_tap_now_ms";
+}
+
+priv const TAP_RING_SLOTS: u64 = 8
+
+priv struct TapSlot {
+    priv data: [u8; 1536]
+    priv len: u64
+}
+
+priv fn empty_tap_slot() -> TapSlot {
+    TapSlot { data: [0; 1536], len: 0 }
+}
+
+priv struct TapRing {
+    priv slots: [TapSlot; 8]
+    priv head: u64
+    priv tail: u64
+    priv count: u64
+}
+
+priv fn tap_ring_new() -> TapRing {
+    TapRing {
+        slots: [
+            empty_tap_slot(),
+            empty_tap_slot(),
+            empty_tap_slot(),
+            empty_tap_slot(),
+            empty_tap_slot(),
+            empty_tap_slot(),
+            empty_tap_slot(),
+            empty_tap_slot(),
+        ],
+        head: 0,
+        tail: 0,
+        count: 0,
+    }
+}
+
+/// Sans-I/O `Medium.Ethernet` driver backed by fixed RX/TX rings bridged to `/dev/net/tun`.
+pub struct TapDriver {
+    priv caps: blood_net.driver.Capabilities
+    priv rx_ring: TapRing
+    priv tx_ring: TapRing
+    priv rx_leased: bool
+    priv tx_leased: bool
+}
+
+pub fn TapDriver.new(mac: blood_net.wire.MacAddr) -> TapDriver {
+    TapDriver {
+        caps: blood_net.driver.Capabilities {
+            medium: .Ethernet,
+            max_transmission_unit: blood_net.driver.DEFAULT_IP_MTU,
+            mac_addr: .Some(mac),
+            max_burst_size: .Some(TAP_RING_SLOTS),
+        },
+        rx_ring: tap_ring_new(),
+        tx_ring: tap_ring_new(),
+        rx_leased: false,
+        tx_leased: false,
+    }
+}
+
+pub fn TapDriver.push_rx_frame(mut d: TapDriver, frame: [u8]) -> bool {
+    if d.rx_ring.count >= TAP_RING_SLOTS || frame.len() > blood_net.driver.FRAME_SLOT_LEN {
+        return false
+    }
+    let idx: u64 = d.rx_ring.tail
+    let n: u64 = frame.len()
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut d.rx_ring.slots[idx].data[0..n], frame)
+    }
+    d.rx_ring.slots[idx].len = n
+    d.rx_ring.tail = (idx + 1) % TAP_RING_SLOTS
+    d.rx_ring.count += 1
+    true
+}
+
+pub fn TapDriver.pop_tx_frame(mut d: TapDriver, mut dst: [u8]) -> Option<u64> {
+    if d.tx_ring.count == 0 { return .None }
+    let idx: u64 = d.tx_ring.head
+    let n: u64 = d.tx_ring.slots[idx].len
+    if dst.len() < n { return .None }
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut dst[0..n], d.tx_ring.slots[idx].data[0..n])
+    }
+    d.tx_ring.head = (idx + 1) % TAP_RING_SLOTS
+    d.tx_ring.count -= 1
+    .Some(n)
+}
+
+impl blood_net.driver.NetDriver for TapDriver {
+    fn capabilities(d: TapDriver) -> blood_net.driver.Capabilities { d.caps }
+    fn medium(d: TapDriver) -> blood_net.driver.Medium { d.caps.medium }
+    fn mtu(d: TapDriver) -> u64 { d.caps.max_transmission_unit }
+    fn mac_addr(d: TapDriver) -> Option<blood_net.wire.MacAddr> { d.caps.mac_addr }
+    fn link_state(_d: TapDriver) -> blood_net.driver.LinkState { .Up }
+
+    fn rx_poll(mut d: TapDriver) -> Option<blood_net.driver.RxToken> {
+        if d.rx_leased || d.rx_ring.count == 0 { return .None }
+        let idx: u64 = d.rx_ring.head
+        let frame_len: u64 = d.rx_ring.slots[idx].len
+        d.rx_leased = true
+        .Some(blood_net.driver.RxToken.new(idx, frame_len))
+    }
+
+    fn rx_bytes(d: TapDriver, tok: blood_net.driver.RxToken) -> [u8] {
+        d.rx_ring.slots[tok.slot()].data[0..tok.len()]
+    }
+
+    fn rx_release(mut d: TapDriver, move tok: blood_net.driver.RxToken) {
+        let _ = tok.into_parts()
+        d.rx_ring.head = (d.rx_ring.head + 1) % TAP_RING_SLOTS
+        d.rx_ring.count -= 1
+        d.rx_leased = false
+    }
+
+    fn tx_poll(mut d: TapDriver, len: u64) -> Option<blood_net.driver.TxToken> {
+        let limit: u64 = blood_net.driver.max_frame_len(d.caps)
+        if d.tx_leased || d.tx_ring.count >= TAP_RING_SLOTS || len > limit || len > blood_net.driver.FRAME_SLOT_LEN {
+            return .None
+        }
+        d.tx_leased = true
+        .Some(blood_net.driver.TxToken.new(d.tx_ring.tail, limit))
+    }
+
+    fn tx_consume(
+        mut d: TapDriver,
+        move tok: blood_net.driver.TxToken,
+        len: u64,
+        f: (mut [u8]) -> u64
+    ) -> bool {
+        let (slot, cap) = tok.into_parts()
+        d.tx_leased = false
+        if len > cap || len > blood_net.driver.FRAME_SLOT_LEN { return false }
+        let written: u64 = f(mut d.tx_ring.slots[slot].data[0..len])
+        if written == 0 || written > len { return false }
+        d.tx_ring.slots[slot].len = written
+        d.tx_ring.tail = (slot + 1) % TAP_RING_SLOTS
+        d.tx_ring.count += 1
+        true
+    }
+
+    fn tx_cancel(mut d: TapDriver, move tok: blood_net.driver.TxToken) {
+        let _ = tok.into_parts()
+        d.tx_leased = false
+    }
+}
+
+priv fn write_line(msg: str) needs { std.sys.Stdio } {
+    match try std.sys.Stdio.write_out(msg) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Attaches to Linux TAP device `blood0` (or `argv[0]`) and serves ARP, ICMPv4 ping,
+/// and UDP echo on port 7000 at `10.77.0.2/24` (gateway `10.77.0.1`).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { TapIo } {
+        run_tap_main()
+    }
+}
+
+priv fn run_tap_main() -> u8 needs { TapIo, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let tap_name: str = if args.len() > 0 { args[0].clone() } else { "blood0" }
+    let fd: i32 = TapIo.open(tap_name)
+    if fd < 0 {
+        std.sys.Stdio.eprintln("blood_net_tap: failed to open TAP device '$tap_name' (/dev/net/tun)")
+        std.sys.Stdio.eprintln("Create and configure it first:")
+        std.sys.Stdio.eprintln("  sudo ip tuntap add dev $tap_name mode tap user $$USER")
+        std.sys.Stdio.eprintln("  sudo ip addr add 10.77.0.1/24 dev $tap_name")
+        std.sys.Stdio.eprintln("  sudo ip link set $tap_name up")
+        return 1
+    }
+    defer TapIo.close_fd(fd)
+
+    let mac = blood_net.wire.MacAddr.new(0x02, 0xB1, 0x00, 0xD0, 0x00, 0x02)
+    let local_ip = blood_net.wire.Ipv4Addr.new(10, 77, 0, 2)
+    let gw_ip = blood_net.wire.Ipv4Addr.new(10, 77, 0, 1)
+    let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(local_ip, 24) else { return 2 }
+
+    let iface = blood_net.iface.Interface.new(
+        blood_net.iface.InterfaceConfig.ethernet(mac, cidr, .Some(gw_ip))
+    )
+    let drv = TapDriver.new(mac)
+    let sockets = blood_net.socket.SocketSet.new(4)
+    let .Ok(echo_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(4096, 8, 4096, 8)) else { return 3 }
+    let .Ok(_) = try sockets.udp_bind(echo_h, 7000) else { return 4 }
+
+    write_line("blood_net_tap ready: dev=$tap_name ip=10.77.0.2/24 gw=10.77.0.1 udp_echo=7000\n")
+
+    let rx_buf: [u8; 1536] = [0; 1536]
+    let tx_buf: [u8; 1536] = [0; 1536]
+    let echo_buf: [u8; 1472] = [0; 1472]
+
+    while true {
+        let _ = TapIo.poll_wait(fd, 10)
+
+        // Drain all available Ethernet frames from the Linux TAP device
+        while true {
+            let n: i64 = TapIo.read_frame(fd, mut rx_buf)
+            if n <= 0 { break }
+            let n_u64: u64 = n.to_u64()
+            if !drv.push_rx_frame(rx_buf[0..n_u64]) { break }
+        }
+
+        let now: u64 = TapIo.now_ms()
+        let _ = iface.poll(now, mut drv, mut sockets)
+
+        // Echo any received UDP datagrams on port 7000
+        while sockets.udp_can_recv(echo_h) {
+            match try sockets.udp_recv_from(echo_h, mut echo_buf) {
+                .Ok(.Some((remote, len))) => {
+                    match try sockets.udp_send_to(echo_h, remote, echo_buf[0..len]) {
+                        .Ok(_) => ()
+                        .Err(_) => break
+                    }
+                }
+                .Ok(.None) => break
+                .Err(_) => break
+            }
+        }
+
+        let _ = iface.poll(TapIo.now_ms(), mut drv, mut sockets)
+
+        // Flush all outbound Ethernet frames back to the Linux kernel TAP device
+        while drv.pop_tx_frame(mut tx_buf) is .Some(tx_len) {
+            let _ = TapIo.write_frame(fd, tx_buf[0..tx_len])
+        }
+    }
+    0
+}

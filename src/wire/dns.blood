@@ -1,0 +1,302 @@
+/// RFC 1035 minimal DNS A-record query/response wire codec (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const DNS_PORT: u16 = 53
+pub const DNS_HEADER_LEN: u64 = 12
+pub const DNS_TYPE_A: u16 = 1
+pub const DNS_CLASS_IN: u16 = 1
+pub const DNS_MAX_NAME_LEN: u64 = 253
+pub const DNS_MAX_LABEL_LEN: u64 = 63
+pub const DNS_MAX_ANSWERS: u64 = 4
+pub const DNS_MAX_POINTER_HOPS: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum DnsRcode {
+    NoError
+    FormatError
+    ServerFailure
+    NameError
+    NotImplemented
+    Refused
+    Other(u8)
+}
+
+pub fn DnsRcode.from_u8(raw: u8) -> DnsRcode {
+    match raw {
+        0 => .NoError
+        1 => .FormatError
+        2 => .ServerFailure
+        3 => .NameError
+        4 => .NotImplemented
+        5 => .Refused
+        other => .Other(other)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DnsAnswer {
+    pub addr: Ipv4Addr
+    pub ttl_s: u32
+}
+
+pub fn DnsAnswer.empty() -> DnsAnswer {
+    DnsAnswer { addr: Ipv4Addr.unspecified(), ttl_s: 0 }
+}
+
+@derive(Copy, Eq, Show)
+pub struct DnsResponse {
+    pub id: u16
+    pub rcode: DnsRcode
+    pub truncated: bool
+    pub answers: [DnsAnswer; 4]
+    pub answer_count: u8
+}
+
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Validates `domain` syntax (non-empty, `<= 253` bytes, labels `1..=63` bytes, optional single trailing dot).
+pub fn dns_domain_valid(domain: [u8]) -> bool {
+    let n: u64 = domain.len()
+    if n == 0 { return false }
+    let eff_len: u64 = if domain[n - 1] == '.' { n - 1 } else { n }
+    if eff_len == 0 || eff_len > DNS_MAX_NAME_LEN { return false }
+    let label_len: u64 = 0
+    for i in 0u64..eff_len {
+        let c: u8 = domain[i]
+        if c == '.' {
+            if label_len == 0 || label_len > DNS_MAX_LABEL_LEN { return false }
+            label_len = 0
+        } else {
+            label_len += 1
+            if label_len > DNS_MAX_LABEL_LEN { return false }
+        }
+    }
+    label_len > 0 && label_len <= DNS_MAX_LABEL_LEN
+}
+
+/// Encodes an RFC 1035 IPv4 `A` record query (`RD=1`, `QDCOUNT=1`) for `domain` into `dst`.
+/// Returns the encoded DNS message length.
+pub fn emit_dns_query_a(id: u16, domain: [u8], mut dst: [u8]) -> u64 fails { WireError } {
+    if !dns_domain_valid(domain) { fail .InvalidPayload }
+    let eff_len: u64 = if domain[domain.len() - 1] == '.' { domain.len() - 1 } else { domain.len() }
+    // Encoded QNAME length is eff_len + 2 (leading length byte + trailing 0x00 root label)
+    let total: u64 = DNS_HEADER_LEN + eff_len + 2 + 4
+    if dst.len() < total { fail .BufferTooSmall }
+
+    // Header: ID, Flags (RD=0x0100), QDCOUNT=1, AN/NS/AR=0
+    std.bytes.store_u16_be_slice(mut dst, 0, id)
+    std.bytes.store_u16_be_slice(mut dst, 2, 0x0100u16)
+    std.bytes.store_u16_be_slice(mut dst, 4, 1)
+    std.bytes.store_u16_be_slice(mut dst, 6, 0)
+    std.bytes.store_u16_be_slice(mut dst, 8, 0)
+    std.bytes.store_u16_be_slice(mut dst, 10, 0)
+
+    let out_pos: u64 = DNS_HEADER_LEN
+    let label_start: u64 = 0
+    for i in 0u64..=eff_len {
+        let is_sep: bool = if i == eff_len { true } else { domain[i] == '.' }
+        if is_sep {
+            let l_len: u64 = i - label_start
+            dst[out_pos] = l_len.to_u8()
+            out_pos += 1
+            for j in label_start..i {
+                dst[out_pos] = domain[j]
+                out_pos += 1
+            }
+            label_start = i + 1
+        }
+    }
+    dst[out_pos] = 0
+    out_pos += 1
+    std.bytes.store_u16_be_slice(mut dst, out_pos, DNS_TYPE_A)
+    std.bytes.store_u16_be_slice(mut dst, out_pos + 2, DNS_CLASS_IN)
+    out_pos + 4
+}
+
+/// Skips a DNS name at `start` (handling compression pointers safely with hop + bounds limits).
+/// Returns the byte offset immediately after the name in the packet stream.
+priv fn skip_dns_name(buf: [u8], start: u64) -> u64 fails { WireError } {
+    let len: u64 = buf.len()
+    let pos: u64 = start
+    let next_after: u64 = 0
+    let jumped: bool = false
+    let hops: u64 = 0
+    let labels_seen: u64 = 0
+
+    while true {
+        if pos >= len { fail .Truncated }
+        let tag: u8 = buf[pos]
+        if tag == 0 {
+            if !jumped {
+                return pos + 1
+            }
+            return next_after
+        }
+        let hi: u8 = tag & 0xC0
+        if hi == 0xC0 {
+            if pos + 1 >= len { fail .Truncated }
+            let ptr: u64 = (((tag & 0x3F).to_u16() << 8) | buf[pos + 1].to_u16()).to_u64()
+            if ptr >= len || ptr == pos { fail .InvalidPayload }
+            if !jumped {
+                next_after = pos + 2
+                jumped = true
+            }
+            hops += 1
+            if hops > DNS_MAX_POINTER_HOPS { fail .InvalidPayload }
+            pos = ptr
+        } else if hi == 0 {
+            let l_len: u64 = tag.to_u64()
+            if l_len > DNS_MAX_LABEL_LEN { fail .InvalidPayload }
+            if pos + 1 + l_len > len { fail .Truncated }
+            pos += 1 + l_len
+            labels_seen += 1
+            if labels_seen > 128 { fail .InvalidPayload }
+        } else {
+            // Reserved 01/10 label type bits
+            fail .InvalidPayload
+        }
+    }
+    fail .InvalidPayload
+}
+
+/// Compares a DNS wire QNAME starting at `start` against ASCII `expected_domain` (case-insensitive)
+/// while enforcing pointer hop and bounds limits. Returns the offset right after the wire name.
+priv fn match_dns_name(buf: [u8], start: u64, expected_domain: [u8]) -> (bool, u64) fails { WireError } {
+    let eff_len: u64 = if expected_domain.len() > 0 && expected_domain[expected_domain.len() - 1] == '.' {
+        expected_domain.len() - 1
+    } else {
+        expected_domain.len()
+    }
+    let len: u64 = buf.len()
+    let pos: u64 = start
+    let next_after: u64 = 0
+    let jumped: bool = false
+    let hops: u64 = 0
+    let exp_pos: u64 = 0
+    let matched: bool = true
+
+    while true {
+        if pos >= len { fail .Truncated }
+        let tag: u8 = buf[pos]
+        if tag == 0 {
+            let end_pos: u64 = if jumped { next_after } else { pos + 1 }
+            return (matched && exp_pos == eff_len, end_pos)
+        }
+        let hi: u8 = tag & 0xC0
+        if hi == 0xC0 {
+            if pos + 1 >= len { fail .Truncated }
+            let ptr: u64 = (((tag & 0x3F).to_u16() << 8) | buf[pos + 1].to_u16()).to_u64()
+            if ptr >= len || ptr == pos { fail .InvalidPayload }
+            if !jumped {
+                next_after = pos + 2
+                jumped = true
+            }
+            hops += 1
+            if hops > DNS_MAX_POINTER_HOPS { fail .InvalidPayload }
+            pos = ptr
+        } else if hi == 0 {
+            let l_len: u64 = tag.to_u64()
+            if l_len > DNS_MAX_LABEL_LEN { fail .InvalidPayload }
+            if pos + 1 + l_len > len { fail .Truncated }
+            if matched {
+                if exp_pos > 0 {
+                    if exp_pos >= eff_len || expected_domain[exp_pos] != '.' {
+                        matched = false
+                    } else {
+                        exp_pos += 1
+                    }
+                }
+                if matched {
+                    if l_len > eff_len - exp_pos {
+                        matched = false
+                    } else {
+                        for k in 0u64..l_len {
+                            if ascii_lower(buf[pos + 1 + k]) != ascii_lower(expected_domain[exp_pos + k]) {
+                                matched = false
+                                break
+                            }
+                        }
+                        if matched {
+                            exp_pos += l_len
+                        }
+                    }
+                }
+            }
+            pos += 1 + l_len
+        } else {
+            fail .InvalidPayload
+        }
+    }
+    fail .InvalidPayload
+}
+
+/// Parses and validates an RFC 1035 DNS response against `expected_id` and `expected_domain`.
+/// Extracts up to `DNS_MAX_ANSWERS` (4) IPv4 `A` records while skipping CNAME or other RR types.
+pub fn parse_dns_response(
+    buf: [u8],
+    expected_id: u16,
+    expected_domain: [u8]
+) -> DnsResponse fails { WireError } {
+    if buf.len() < DNS_HEADER_LEN { fail .Truncated }
+    let id: u16 = std.bytes.load_u16_be(buf, 0)
+    if id != expected_id { fail .InvalidPayload }
+    let flags: u16 = std.bytes.load_u16_be(buf, 2)
+    // QR bit (0x8000) must be set for responses
+    if (flags & 0x8000u16) == 0 { fail .InvalidPayload }
+    let truncated: bool = (flags & 0x0200u16) != 0
+    let rcode = DnsRcode.from_u8((flags & 0x000Fu16).to_u8())
+
+    let qdcount: u64 = std.bytes.load_u16_be(buf, 4).to_u64()
+    let ancount: u64 = std.bytes.load_u16_be(buf, 6).to_u64()
+    let pos: u64 = DNS_HEADER_LEN
+
+    // Verify first question matches expected domain + QTYPE=A + QCLASS=IN when present
+    if expected_domain.len() > 0 {
+        if qdcount == 0 { fail .InvalidPayload }
+        let (name_ok, after_name) = match_dns_name(buf, pos, expected_domain)?
+        if !name_ok || after_name + 4 > buf.len() { fail .InvalidPayload }
+        let qtype: u16 = std.bytes.load_u16_be(buf, after_name)
+        let qclass: u16 = std.bytes.load_u16_be(buf, after_name + 2)
+        if qtype != DNS_TYPE_A || qclass != DNS_CLASS_IN { fail .InvalidPayload }
+        pos = after_name + 4
+        for _ in 1u64..qdcount {
+            pos = skip_dns_name(buf, pos)?
+            if pos + 4 > buf.len() { fail .Truncated }
+            pos += 4
+        }
+    } else {
+        for _ in 0u64..qdcount {
+            pos = skip_dns_name(buf, pos)?
+            if pos + 4 > buf.len() { fail .Truncated }
+            pos += 4
+        }
+    }
+
+    let empty = DnsAnswer.empty()
+    let answers: [DnsAnswer; 4] = [empty, empty, empty, empty]
+    let answer_count: u8 = 0
+
+    for _ in 0u64..ancount {
+        pos = skip_dns_name(buf, pos)?
+        if pos + 10 > buf.len() { fail .Truncated }
+        let rtype: u16 = std.bytes.load_u16_be(buf, pos)
+        let rclass: u16 = std.bytes.load_u16_be(buf, pos + 2)
+        let ttl_s: u32 = std.bytes.load_u32_be(buf, pos + 4)
+        let rdlength: u64 = std.bytes.load_u16_be(buf, pos + 8).to_u64()
+        pos += 10
+        if rdlength > buf.len() - pos { fail .Truncated }
+
+        if rtype == DNS_TYPE_A && rclass == DNS_CLASS_IN && rdlength == 4 {
+            if answer_count.to_u64() < DNS_MAX_ANSWERS {
+                let ip = Ipv4Addr.from_bytes(buf[pos..pos + 4])?
+                answers[answer_count.to_u64()] = DnsAnswer { addr: ip, ttl_s }
+                answer_count += 1
+            }
+        }
+        pos += rdlength
+    }
+
+    DnsResponse { id, rcode, truncated, answers, answer_count }
+}

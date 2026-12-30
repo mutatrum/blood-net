@@ -197,7 +197,50 @@ def main() -> int:
             assert src_p == 7000 and dst_p == 40000 + idx and r_payload == msg
             print(f"  udp echo #{idx}: {len(r_payload)} bytes verified (csum=0x{u_csum:04x}) rtt={rtt_ms:.2f} ms")
 
-        print("\nALL LIVE ESP32-S3 HARDWARE SLIP PING + UDP ECHO TESTS PASSED!")
+        # 3. Live RFC 1035 DNS A-record query driven by ESP32-S3 DnsClient over SLIP
+        print("\n=== Live DNS Client Query (ESP32-S3 DnsClient -> 10.0.0.1:53 -> ESP32-S3) ===")
+        trigger = b"resolve:blood-lang.org"
+        udp_trig = build_udp(HOST_IP, ESP_IP, 45000, 7000, trigger)
+        t0 = time.monotonic()
+        os.write(fd, slip_encode(build_ipv4(17, HOST_IP, ESP_IP, udp_trig, ident=200)))
+
+        # Expect ESP32-S3 to emit a real RFC 1035 DNS query to 10.0.0.1:53
+        dns_req_pkt = read_slip_frame(fd, timeout_s=2.0)
+        ver_ihl, _, total_len, _, _, _, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", dns_req_pkt[:20])
+        ihl = (ver_ihl & 0x0F) * 4
+        assert internet_checksum(dns_req_pkt[:ihl]) == 0
+        assert src == ESP_IP and dst == HOST_IP and proto == 17
+        q_udp = dns_req_pkt[ihl:total_len]
+        q_sport, q_dport, q_ulen, _ = struct.unpack("!HHHH", q_udp[:8])
+        assert q_dport == 53, f"expected DNS port 53, got {q_dport}"
+        dns_q = q_udp[8:q_ulen]
+        tx_id = struct.unpack("!H", dns_q[:2])[0]
+        print(f"  received DNS query from ESP32-S3 (tx_id=0x{tx_id:04x}, len={len(dns_q)} B, sport={q_sport})")
+
+        # Reply with a compressed RFC 1035 A record: blood-lang.org -> 93.184.216.34
+        resolved_ip = bytes([93, 184, 216, 34])
+        dns_ans = bytearray(dns_q)
+        struct.pack_into("!H", dns_ans, 2, 0x8180)  # QR=1, RD=1, RA=1, NOERROR
+        struct.pack_into("!H", dns_ans, 6, 1)       # ANCOUNT=1
+        dns_ans.extend(struct.pack("!HHHLH4s", 0xC00C, 1, 1, 120, 4, resolved_ip))
+        dns_rep_udp = build_udp(HOST_IP, ESP_IP, 53, q_sport, bytes(dns_ans))
+        os.write(fd, slip_encode(build_ipv4(17, HOST_IP, ESP_IP, dns_rep_udp, ident=201)))
+
+        # Expect ESP32-S3 to parse the compressed DNS reply and return `OK:<4-byte-ip>` on UDP
+        final_pkt = read_slip_frame(fd, timeout_s=2.0)
+        rtt_ms = (time.monotonic() - t0) * 1000.0
+        ver_ihl, _, total_len, _, _, _, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", final_pkt[:20])
+        ihl = (ver_ihl & 0x0F) * 4
+        assert internet_checksum(final_pkt[:ihl]) == 0
+        f_udp = final_pkt[ihl:total_len]
+        f_sport, f_dport, f_ulen, _ = struct.unpack("!HHHH", f_udp[:8])
+        f_payload = f_udp[8:f_ulen]
+        assert f_sport == 7000 and f_dport == 45000
+        assert f_payload == b"OK:" + resolved_ip, f"unexpected DNS result payload {f_payload!r}"
+        ip_str = ".".join(str(b) for b in f_payload[3:7])
+        print(f"  ESP32-S3 resolved blood-lang.org -> {ip_str} (end-to-end rtt={rtt_ms:.2f} ms)")
+
+        print("\nALL LIVE ESP32-S3 HARDWARE SLIP PING + UDP ECHO + DNS TESTS PASSED!")
         return 0
     finally:
         os.close(fd)

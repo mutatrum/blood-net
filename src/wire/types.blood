@@ -153,6 +153,25 @@ pub fn Ipv4Cidr.new(addr: Ipv4Addr, prefix_len: u8) -> Ipv4Cidr fails { WireErro
     Ipv4Cidr { addr, prefix_len }
 }
 
+/// Builds an `Ipv4Cidr` from an address and a contiguous subnet mask (e.g. `255.255.255.0` -> `/24`).
+/// Fails with `WireError.InvalidPrefixLen` if `mask` is not a contiguous prefix of 1-bits followed by 0-bits.
+pub fn Ipv4Cidr.from_mask(addr: Ipv4Addr, mask: Ipv4Addr) -> Ipv4Cidr fails { WireError } {
+    let raw: u32 = mask.to_u32()
+    let prefix: u8 = 0
+    let seen_zero: bool = false
+    for i in 0u8..32 {
+        let shift: u8 = 31 - i
+        let bit: u32 = (raw >> shift) & 1u32
+        if bit == 1u32 {
+            if seen_zero { fail .InvalidPrefixLen }
+            prefix += 1
+        } else {
+            seen_zero = true
+        }
+    }
+    Ipv4Cidr { addr, prefix_len: prefix }
+}
+
 pub fn Ipv4Cidr.netmask(c: Ipv4Cidr) -> Ipv4Addr {
     if c.prefix_len == 0 {
         return Ipv4Addr.unspecified()

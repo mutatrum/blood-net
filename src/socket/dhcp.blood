@@ -1,0 +1,333 @@
+/// Zero-allocation RFC 2131 DHCPv4 client state machine (`blood_net.socket`).
+namespace blood_net.socket
+
+pub const DHCP_INIT_BACKOFF_MS: u64 = 1_000
+pub const DHCP_MAX_BACKOFF_MS: u64 = 16_000
+pub const DHCP_DEFAULT_LEASE_S: u32 = 3600
+
+@derive(Copy, Eq, Show)
+pub enum DhcpState {
+    Discovering
+    Requesting
+    Bound
+    Renewing
+    Rebinding
+}
+
+/// Active IPv4 network configuration leased via DHCPv4.
+@derive(Copy, Eq, Show)
+pub struct DhcpConfig {
+    pub ip_cidr: blood_net.wire.Ipv4Cidr
+    pub gateway: Option<blood_net.wire.Ipv4Addr>
+    pub dns_servers: [blood_net.wire.Ipv4Addr; 3]
+    pub dns_count: u8
+    pub server_id: blood_net.wire.Ipv4Addr
+    pub lease_time_s: u32
+}
+
+/// Configuration change emitted by `DhcpClient.poll`.
+@derive(Copy, Eq, Show)
+pub enum DhcpEvent {
+    NoChange
+    Configured(DhcpConfig)
+    Deconfigured
+}
+
+/// Pure, deterministic DHCPv4 client riding on a caller-owned UDP port-68 socket.
+pub struct DhcpClient {
+    priv mac: blood_net.wire.MacAddr
+    priv state: DhcpState
+    priv xid: u32
+    priv next_tx_ms: u64
+    priv backoff_ms: u64
+    priv started_ms: u64
+    priv has_started: bool
+    priv offered_ip: blood_net.wire.Ipv4Addr
+    priv server_id: blood_net.wire.Ipv4Addr
+    priv active: Option<DhcpConfig>
+    priv t1_ms: u64
+    priv t2_ms: u64
+    priv expire_ms: u64
+}
+
+/// Creates a new DHCPv4 client with caller-supplied MAC address and initial transaction ID seed.
+pub fn DhcpClient.new(mac: blood_net.wire.MacAddr, initial_xid: u32) -> DhcpClient {
+    DhcpClient {
+        mac,
+        state: .Discovering,
+        xid: if initial_xid == 0 { 1 } else { initial_xid },
+        next_tx_ms: 0,
+        backoff_ms: DHCP_INIT_BACKOFF_MS,
+        started_ms: 0,
+        has_started: false,
+        offered_ip: blood_net.wire.Ipv4Addr.unspecified(),
+        server_id: blood_net.wire.Ipv4Addr.unspecified(),
+        active: .None,
+        t1_ms: 0,
+        t2_ms: 0,
+        expire_ms: 0,
+    }
+}
+
+pub fn DhcpClient.state(c: DhcpClient) -> DhcpState {
+    c.state
+}
+
+pub fn DhcpClient.config(c: DhcpClient) -> Option<DhcpConfig> {
+    c.active
+}
+
+pub fn DhcpClient.current_xid(c: DhcpClient) -> u32 {
+    c.xid
+}
+
+@overflow(wrap)
+priv fn bump_xid(mut c: DhcpClient) {
+    c.xid = c.xid + 1
+    if c.xid == 0 { c.xid = 1 }
+}
+
+priv fn next_backoff(cur: u64) -> u64 {
+    let doubled: u64 = cur * 2
+    if doubled > DHCP_MAX_BACKOFF_MS { DHCP_MAX_BACKOFF_MS } else { doubled }
+}
+
+/// Resets the client back to `Discovering` immediately at `now_ms`.
+pub fn DhcpClient.reset(mut c: DhcpClient, now_ms: u64) {
+    bump_xid(mut c)
+    c.state = .Discovering
+    c.next_tx_ms = now_ms
+    c.backoff_ms = DHCP_INIT_BACKOFF_MS
+    c.started_ms = now_ms
+    c.has_started = true
+    c.offered_ip = blood_net.wire.Ipv4Addr.unspecified()
+    c.server_id = blood_net.wire.Ipv4Addr.unspecified()
+    c.active = .None
+    c.t1_ms = 0
+    c.t2_ms = 0
+    c.expire_ms = 0
+}
+
+priv fn send_dhcp_packet(
+    pkt: blood_net.wire.DhcpPacket,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    mut sockets: SocketSet,
+    udp_handle: SocketHandle
+) -> bool {
+    let buf: [u8; 384] = [0; 384]
+    let .Ok(n) = try blood_net.wire.emit_dhcpv4(pkt, mut buf) else { return false }
+    let dst = blood_net.wire.IpEndpoint.new(dst_ip, blood_net.wire.DHCP_SERVER_PORT)
+    match try sockets.udp_send_to(udp_handle, dst, buf[0..n]) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn elapsed_secs(now_ms: u64, started_ms: u64) -> u16 {
+    if now_ms <= started_ms { return 0 }
+    let s: u64 = (now_ms - started_ms) / 1_000
+    if s > 65535 { 65535 } else { s.to_u16() }
+}
+
+priv fn build_config_from_ack(ack: blood_net.wire.DhcpPacket, fallback_server: blood_net.wire.Ipv4Addr) -> Option<DhcpConfig> {
+    if ack.your_ip.is_unspecified() { return .None }
+    let mask: blood_net.wire.Ipv4Addr = ack.subnet_mask ?? blood_net.wire.Ipv4Addr.new(255, 255, 255, 0)
+    let .Ok(ip_cidr) = try blood_net.wire.Ipv4Cidr.from_mask(ack.your_ip, mask) else { return .None }
+    let server_id: blood_net.wire.Ipv4Addr = ack.server_id ?? (if !ack.server_ip.is_unspecified() { ack.server_ip } else { fallback_server })
+    let lease_time_s: u32 = ack.lease_time_s ?? DHCP_DEFAULT_LEASE_S
+    if lease_time_s == 0 { return .None }
+    .Some(DhcpConfig {
+        ip_cidr,
+        gateway: ack.router,
+        dns_servers: ack.dns_servers,
+        dns_count: ack.dns_count,
+        server_id,
+        lease_time_s,
+    })
+}
+
+priv fn arm_lease_timers(mut c: DhcpClient, ack: blood_net.wire.DhcpPacket, cfg: DhcpConfig, now_ms: u64) {
+    let lease_ms: u64 = cfg.lease_time_s.to_u64() * 1_000
+    let t1_s: u64 = match ack.renewal_t1_s {
+        .Some(v) if v > 0 && v < cfg.lease_time_s => v.to_u64()
+        _ => (cfg.lease_time_s / 2).to_u64()
+    }
+    let t2_s: u64 = match ack.rebinding_t2_s {
+        .Some(v) if v.to_u64() > t1_s && v < cfg.lease_time_s => v.to_u64()
+        _ => (cfg.lease_time_s.to_u64() * 7) / 8
+    }
+    c.t1_ms = now_ms + t1_s * 1_000
+    c.t2_ms = now_ms + t2_s * 1_000
+    c.expire_ms = now_ms + lease_ms
+}
+
+/// Polls the DHCPv4 state machine at monotonic timestamp `now_ms`.
+/// Caller must keep `udp_handle` bound to `DHCP_CLIENT_PORT` (68). Zero heap allocations.
+pub fn DhcpClient.poll(
+    mut c: DhcpClient,
+    now_ms: u64,
+    mut sockets: SocketSet,
+    udp_handle: SocketHandle
+) -> DhcpEvent {
+    if !c.has_started {
+        c.has_started = true
+        c.started_ms = now_ms
+        c.next_tx_ms = now_ms
+    }
+
+    let event: DhcpEvent = .NoChange
+
+    // 1. Drain inbound DHCPv4 replies on UDP port 68
+    let rx_buf: [u8; 576] = [0; 576]
+    while sockets.udp_can_recv(udp_handle) {
+        let res = try sockets.udp_recv_from(udp_handle, mut rx_buf)
+        let .Ok(.Some((_remote, n))) = res else { break }
+        let .Ok(pkt) = try blood_net.wire.parse_dhcpv4(rx_buf[0..n]) else { continue }
+        if pkt.op != blood_net.wire.DHCP_OP_REPLY || pkt.xid != c.xid || pkt.client_mac != c.mac {
+            continue
+        }
+
+        match c.state {
+            .Discovering => {
+                if pkt.message_type is .Offer && !pkt.your_ip.is_unspecified() {
+                    if pkt.server_id is .Some(sid) {
+                        c.offered_ip = pkt.your_ip
+                        c.server_id = sid
+                        c.state = .Requesting
+                        c.backoff_ms = DHCP_INIT_BACKOFF_MS
+                        c.next_tx_ms = now_ms
+                    }
+                }
+            }
+            .Requesting | .Renewing | .Rebinding => {
+                if pkt.message_type is .Ack {
+                    if build_config_from_ack(pkt, c.server_id) is .Some(cfg) {
+                        c.active = .Some(cfg)
+                        c.server_id = cfg.server_id
+                        c.offered_ip = cfg.ip_cidr.addr
+                        c.state = .Bound
+                        c.backoff_ms = DHCP_INIT_BACKOFF_MS
+                        arm_lease_timers(mut c, pkt, cfg, now_ms)
+                        event = .Configured(cfg)
+                    }
+                } else if pkt.message_type is .Nak {
+                    let was_configured: bool = c.active is .Some(_)
+                    c.reset(now_ms)
+                    if was_configured {
+                        event = .Deconfigured
+                    }
+                }
+            }
+            .Bound => ()
+        }
+    }
+
+    // 2. Advance lease timers for Bound / Renewing / Rebinding
+    if c.active is .Some(_) {
+        if now_ms >= c.expire_ms {
+            c.reset(now_ms)
+            event = .Deconfigured
+        } else if c.state is .Bound && now_ms >= c.t1_ms {
+            bump_xid(mut c)
+            c.state = .Renewing
+            c.started_ms = now_ms
+            c.backoff_ms = DHCP_INIT_BACKOFF_MS
+            c.next_tx_ms = now_ms
+        } else if c.state is .Renewing && now_ms >= c.t2_ms {
+            c.state = .Rebinding
+            c.backoff_ms = DHCP_INIT_BACKOFF_MS
+            c.next_tx_ms = now_ms
+        }
+    }
+
+    // 3. Emit scheduled Discover or Request packets when due
+    match c.state {
+        .Discovering => {
+            if now_ms >= c.next_tx_ms {
+                let base = blood_net.wire.DhcpPacket.empty(
+                    blood_net.wire.DHCP_OP_REQUEST,
+                    c.xid,
+                    c.mac,
+                    .Discover
+                )
+                let disc = blood_net.wire.DhcpPacket {
+                    secs: elapsed_secs(now_ms, c.started_ms),
+                    flags: blood_net.wire.DHCP_FLAG_BROADCAST,
+                    ..base
+                }
+                if send_dhcp_packet(disc, blood_net.wire.Ipv4Addr.broadcast(), mut sockets, udp_handle) {
+                    c.next_tx_ms = now_ms + c.backoff_ms
+                    c.backoff_ms = next_backoff(c.backoff_ms)
+                }
+            }
+        }
+        .Requesting => {
+            if now_ms >= c.next_tx_ms {
+                let base = blood_net.wire.DhcpPacket.empty(
+                    blood_net.wire.DHCP_OP_REQUEST,
+                    c.xid,
+                    c.mac,
+                    .Request
+                )
+                let req = blood_net.wire.DhcpPacket {
+                    secs: elapsed_secs(now_ms, c.started_ms),
+                    flags: blood_net.wire.DHCP_FLAG_BROADCAST,
+                    server_id: .Some(c.server_id),
+                    requested_ip: .Some(c.offered_ip),
+                    ..base
+                }
+                if send_dhcp_packet(req, blood_net.wire.Ipv4Addr.broadcast(), mut sockets, udp_handle) {
+                    c.next_tx_ms = now_ms + c.backoff_ms
+                    c.backoff_ms = next_backoff(c.backoff_ms)
+                }
+            }
+        }
+        .Renewing => {
+            if now_ms >= c.next_tx_ms {
+                if c.active is .Some(cfg) {
+                    let base = blood_net.wire.DhcpPacket.empty(
+                        blood_net.wire.DHCP_OP_REQUEST,
+                        c.xid,
+                        c.mac,
+                        .Request
+                    )
+                    let renew = blood_net.wire.DhcpPacket {
+                        secs: elapsed_secs(now_ms, c.started_ms),
+                        flags: 0,
+                        client_ip: cfg.ip_cidr.addr,
+                        ..base
+                    }
+                    if send_dhcp_packet(renew, cfg.server_id, mut sockets, udp_handle) {
+                        c.next_tx_ms = now_ms + c.backoff_ms
+                        c.backoff_ms = next_backoff(c.backoff_ms)
+                    }
+                }
+            }
+        }
+        .Rebinding => {
+            if now_ms >= c.next_tx_ms {
+                if c.active is .Some(cfg) {
+                    let base = blood_net.wire.DhcpPacket.empty(
+                        blood_net.wire.DHCP_OP_REQUEST,
+                        c.xid,
+                        c.mac,
+                        .Request
+                    )
+                    let rebind = blood_net.wire.DhcpPacket {
+                        secs: elapsed_secs(now_ms, c.started_ms),
+                        flags: blood_net.wire.DHCP_FLAG_BROADCAST,
+                        client_ip: cfg.ip_cidr.addr,
+                        ..base
+                    }
+                    if send_dhcp_packet(rebind, blood_net.wire.Ipv4Addr.broadcast(), mut sockets, udp_handle) {
+                        c.next_tx_ms = now_ms + c.backoff_ms
+                        c.backoff_ms = next_backoff(c.backoff_ms)
+                    }
+                }
+            }
+        }
+        .Bound => ()
+    }
+
+    event
+}

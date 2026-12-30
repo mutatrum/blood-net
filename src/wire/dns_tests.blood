@@ -1,0 +1,100 @@
+namespace blood_net.wire
+
+@budget(max_heap_allocs: 0)
+priv fn check_dns_codec_zero_alloc() -> bool fails { WireError } {
+    let qbuf: [u8; 64] = [0; 64]
+    let qlen: u64 = emit_dns_query_a(0x4242, b"api.example.com", mut qbuf)?
+    assert qlen == 12 + 17 + 4
+    assert qbuf[12] == 3 && qbuf[13] == 'a' && qbuf[16] == 7 && qbuf[24] == 3 && qbuf[28] == 0
+
+    // Build a synthetic DNS response with compression pointer (0xC0 0x0C) + CNAME + two A records
+    let rbuf: [u8; 128] = [0; 128]
+    let _ = std.slice.copy_bytes(mut rbuf[0..qlen], qbuf[0..qlen])
+    // Flags: QR=1, RD=1, RA=1 -> 0x8180; ANCOUNT=3 (1 CNAME + 2 A)
+    std.bytes.store_u16_be_slice(mut rbuf, 2, 0x8180u16)
+    std.bytes.store_u16_be_slice(mut rbuf, 6, 3)
+
+    let pos: u64 = qlen
+    // Answer 1: CNAME using compression pointer to offset 12 (0xC00C)
+    rbuf[pos] = 0xC0
+    rbuf[pos + 1] = 12
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 2, 5) // CNAME
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 4, DNS_CLASS_IN)
+    std.bytes.store_u32_be_slice(mut rbuf, pos + 6, 300)
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 10, 2) // rdlength = 2 (ptr)
+    rbuf[pos + 12] = 0xC0
+    rbuf[pos + 13] = 12
+    pos += 14
+
+    // Answer 2: A record 93.184.216.34
+    rbuf[pos] = 0xC0
+    rbuf[pos + 1] = 12
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 2, DNS_TYPE_A)
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 4, DNS_CLASS_IN)
+    std.bytes.store_u32_be_slice(mut rbuf, pos + 6, 120)
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 10, 4)
+    rbuf[pos + 12] = 93
+    rbuf[pos + 13] = 184
+    rbuf[pos + 14] = 216
+    rbuf[pos + 15] = 34
+    pos += 16
+
+    // Answer 3: A record 93.184.216.35
+    rbuf[pos] = 0xC0
+    rbuf[pos + 1] = 12
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 2, DNS_TYPE_A)
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 4, DNS_CLASS_IN)
+    std.bytes.store_u32_be_slice(mut rbuf, pos + 6, 60)
+    std.bytes.store_u16_be_slice(mut rbuf, pos + 10, 4)
+    rbuf[pos + 12] = 93
+    rbuf[pos + 13] = 184
+    rbuf[pos + 14] = 216
+    rbuf[pos + 15] = 35
+    pos += 16
+
+    // Case-insensitive question match ("API.Example.COM.")
+    let resp = parse_dns_response(rbuf[0..pos], 0x4242, b"API.Example.COM.")?
+    assert resp.id == 0x4242
+    assert resp.rcode == DnsRcode.NoError
+    assert !resp.truncated
+    assert resp.answer_count == 2
+    assert resp.answers[0] == DnsAnswer { addr: Ipv4Addr.new(93, 184, 216, 34), ttl_s: 120 }
+    assert resp.answers[1] == DnsAnswer { addr: Ipv4Addr.new(93, 184, 216, 35), ttl_s: 60 }
+    true
+}
+
+test "DNS A-record query emit and compressed multi-answer parse are zero-alloc" {
+    assert check_dns_codec_zero_alloc()?
+}
+
+test "DNS parser rejects mismatched tx_id, wrong question, pointer loops, and out-of-bounds pointers" {
+    let qbuf: [u8; 64] = [0; 64]
+    let qlen = emit_dns_query_a(0x1111, b"host.local", mut qbuf)?
+    std.bytes.store_u16_be_slice(mut qbuf, 2, 0x8180u16)
+
+    // Wrong tx_id
+    assert (try parse_dns_response(qbuf[0..qlen], 0x2222, b"host.local")) is .Err(.InvalidPayload)
+    // Wrong domain name
+    assert (try parse_dns_response(qbuf[0..qlen], 0x1111, b"other.local")) is .Err(.InvalidPayload)
+
+    // Compression pointer loop (12 -> 14, 14 -> 12)
+    let loop_pkt: [u8; 20] = [0; 20]
+    std.bytes.store_u16_be_slice(mut loop_pkt, 0, 0x1111)
+    std.bytes.store_u16_be_slice(mut loop_pkt, 2, 0x8180u16)
+    std.bytes.store_u16_be_slice(mut loop_pkt, 4, 1) // QDCOUNT=1
+    loop_pkt[12] = 0xC0
+    loop_pkt[13] = 14
+    loop_pkt[14] = 0xC0
+    loop_pkt[15] = 12
+    assert (try parse_dns_response(loop_pkt, 0x1111, b"")) is .Err(.InvalidPayload)
+
+    // Out-of-bounds compression pointer (>= packet len)
+    loop_pkt[12] = 0xC0
+    loop_pkt[13] = 99
+    assert (try parse_dns_response(loop_pkt, 0x1111, b"")) is .Err(.InvalidPayload)
+
+    // Invalid empty domain or consecutive dots
+    let out: [u8; 64] = [0; 64]
+    assert (try emit_dns_query_a(1, b"", mut out)) is .Err(.InvalidPayload)
+    assert (try emit_dns_query_a(1, b"a..b", mut out)) is .Err(.InvalidPayload)
+}

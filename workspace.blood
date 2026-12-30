@@ -2,5 +2,6 @@ Workspace {
     members: [
         "."
         "examples/esp32s3-slip/blood_shim"
+        "examples/linux-tap"
     ]
 }

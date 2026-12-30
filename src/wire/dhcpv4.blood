@@ -1,0 +1,335 @@
+/// RFC 2131 / RFC 2132 DHCPv4 wire codec (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const DHCP_SERVER_PORT: u16 = 67
+pub const DHCP_CLIENT_PORT: u16 = 68
+pub const DHCP_OP_REQUEST: u8 = 1
+pub const DHCP_OP_REPLY: u8 = 2
+pub const DHCP_HTYPE_ETHERNET: u8 = 1
+pub const DHCP_HLEN_ETHERNET: u8 = 6
+pub const DHCP_FLAG_BROADCAST: u16 = 0x8000
+pub const DHCP_MAGIC_COOKIE: u32 = 0x6382_5363
+pub const DHCP_FIXED_LEN: u64 = 240
+pub const DHCP_MIN_PACKET_LEN: u64 = 300
+pub const DHCP_MAX_DNS_SERVERS: u64 = 3
+
+pub const DHCP_OPT_PAD: u8 = 0
+pub const DHCP_OPT_SUBNET_MASK: u8 = 1
+pub const DHCP_OPT_ROUTER: u8 = 3
+pub const DHCP_OPT_DNS: u8 = 6
+pub const DHCP_OPT_REQUESTED_IP: u8 = 50
+pub const DHCP_OPT_LEASE_TIME: u8 = 51
+pub const DHCP_OPT_MESSAGE_TYPE: u8 = 53
+pub const DHCP_OPT_SERVER_ID: u8 = 54
+pub const DHCP_OPT_PARAM_REQ_LIST: u8 = 55
+pub const DHCP_OPT_RENEWAL_T1: u8 = 58
+pub const DHCP_OPT_REBINDING_T2: u8 = 59
+pub const DHCP_OPT_END: u8 = 255
+
+@derive(Copy, Eq, Show)
+pub enum DhcpMessageType {
+    Discover
+    Offer
+    Request
+    Decline
+    Ack
+    Nak
+    Release
+    Inform
+    Unknown(u8)
+}
+
+pub fn DhcpMessageType.from_u8(raw: u8) -> DhcpMessageType {
+    match raw {
+        1 => .Discover
+        2 => .Offer
+        3 => .Request
+        4 => .Decline
+        5 => .Ack
+        6 => .Nak
+        7 => .Release
+        8 => .Inform
+        other => .Unknown(other)
+    }
+}
+
+pub fn DhcpMessageType.to_u8(mt: DhcpMessageType) -> u8 {
+    match mt {
+        .Discover => 1
+        .Offer => 2
+        .Request => 3
+        .Decline => 4
+        .Ack => 5
+        .Nak => 6
+        .Release => 7
+        .Inform => 8
+        .Unknown(v) => v
+    }
+}
+
+@derive(Eq, Show)
+pub struct DhcpPacket {
+    pub op: u8
+    pub xid: u32
+    pub secs: u16
+    pub flags: u16
+    pub client_ip: Ipv4Addr
+    pub your_ip: Ipv4Addr
+    pub server_ip: Ipv4Addr
+    pub client_mac: MacAddr
+    pub message_type: DhcpMessageType
+    pub server_id: Option<Ipv4Addr>
+    pub requested_ip: Option<Ipv4Addr>
+    pub subnet_mask: Option<Ipv4Addr>
+    pub router: Option<Ipv4Addr>
+    pub dns_servers: [Ipv4Addr; 3]
+    pub dns_count: u8
+    pub lease_time_s: Option<u32>
+    pub renewal_t1_s: Option<u32>
+    pub rebinding_t2_s: Option<u32>
+}
+
+pub fn DhcpPacket.empty(op: u8, xid: u32, client_mac: MacAddr, message_type: DhcpMessageType) -> DhcpPacket {
+    let z = Ipv4Addr.unspecified()
+    DhcpPacket {
+        op,
+        xid,
+        secs: 0,
+        flags: 0,
+        client_ip: z,
+        your_ip: z,
+        server_ip: z,
+        client_mac,
+        message_type,
+        server_id: .None,
+        requested_ip: .None,
+        subnet_mask: .None,
+        router: .None,
+        dns_servers: [z, z, z],
+        dns_count: 0,
+        lease_time_s: .None,
+        renewal_t1_s: .None,
+        rebinding_t2_s: .None,
+    }
+}
+
+/// Parses and validates an RFC 2131/2132 DHCPv4 message from `buf`.
+pub fn parse_dhcpv4(buf: [u8]) -> DhcpPacket fails { WireError } {
+    if buf.len() < DHCP_FIXED_LEN { fail .Truncated }
+    let op: u8 = buf[0]
+    if op != DHCP_OP_REQUEST && op != DHCP_OP_REPLY { fail .InvalidPayload }
+    let htype: u8 = buf[1]
+    let hlen: u8 = buf[2]
+    if htype != DHCP_HTYPE_ETHERNET || hlen != DHCP_HLEN_ETHERNET { fail .UnsupportedProtocol }
+
+    let cookie: u32 = std.bytes.load_u32_be(buf, 236)
+    if cookie != DHCP_MAGIC_COOKIE { fail .InvalidPayload }
+
+    let xid: u32 = std.bytes.load_u32_be(buf, 4)
+    let secs: u16 = std.bytes.load_u16_be(buf, 8)
+    let flags: u16 = std.bytes.load_u16_be(buf, 10)
+    let client_ip = Ipv4Addr.from_bytes(buf[12..16])?
+    let your_ip = Ipv4Addr.from_bytes(buf[16..20])?
+    let server_ip = Ipv4Addr.from_bytes(buf[20..24])?
+    let client_mac = MacAddr.from_bytes(buf[28..34])?
+
+    let z = Ipv4Addr.unspecified()
+    let has_msg_type: bool = false
+    let msg_type: DhcpMessageType = .Unknown(0)
+    let server_id: Option<Ipv4Addr> = .None
+    let requested_ip: Option<Ipv4Addr> = .None
+    let subnet_mask: Option<Ipv4Addr> = .None
+    let router: Option<Ipv4Addr> = .None
+    let dns_servers: [Ipv4Addr; 3] = [z, z, z]
+    let dns_count: u8 = 0
+    let lease_time_s: Option<u32> = .None
+    let renewal_t1_s: Option<u32> = .None
+    let rebinding_t2_s: Option<u32> = .None
+
+    let pos: u64 = DHCP_FIXED_LEN
+    let end: u64 = buf.len()
+    while pos < end {
+        let code: u8 = buf[pos]
+        pos += 1
+        if code == DHCP_OPT_PAD {
+            continue
+        }
+        if code == DHCP_OPT_END {
+            break
+        }
+        if pos >= end { fail .Truncated }
+        let opt_len: u64 = buf[pos].to_u64()
+        pos += 1
+        if opt_len > end - pos { fail .Truncated }
+
+        let opt: [u8] = buf[pos..pos + opt_len]
+        if code == DHCP_OPT_MESSAGE_TYPE {
+            if opt_len != 1 { fail .InvalidPayload }
+            msg_type = DhcpMessageType.from_u8(opt[0])
+            has_msg_type = true
+        } else if code == DHCP_OPT_SUBNET_MASK {
+            if opt_len != 4 { fail .InvalidPayload }
+            subnet_mask = .Some(Ipv4Addr.from_bytes(opt)?)
+        } else if code == DHCP_OPT_ROUTER {
+            if opt_len < 4 || (opt_len % 4) != 0 { fail .InvalidPayload }
+            router = .Some(Ipv4Addr.from_bytes(opt[0..4])?)
+        } else if code == DHCP_OPT_DNS {
+            if opt_len < 4 || (opt_len % 4) != 0 { fail .InvalidPayload }
+            let off: u64 = 0
+            while off + 4 <= opt_len && dns_count.to_u64() < DHCP_MAX_DNS_SERVERS {
+                dns_servers[dns_count.to_u64()] = Ipv4Addr.from_bytes(opt[off..off + 4])?
+                dns_count += 1
+                off += 4
+            }
+        } else if code == DHCP_OPT_REQUESTED_IP {
+            if opt_len != 4 { fail .InvalidPayload }
+            requested_ip = .Some(Ipv4Addr.from_bytes(opt)?)
+        } else if code == DHCP_OPT_LEASE_TIME {
+            if opt_len != 4 { fail .InvalidPayload }
+            lease_time_s = .Some(std.bytes.load_u32_be(opt, 0))
+        } else if code == DHCP_OPT_SERVER_ID {
+            if opt_len != 4 { fail .InvalidPayload }
+            server_id = .Some(Ipv4Addr.from_bytes(opt)?)
+        } else if code == DHCP_OPT_RENEWAL_T1 {
+            if opt_len != 4 { fail .InvalidPayload }
+            renewal_t1_s = .Some(std.bytes.load_u32_be(opt, 0))
+        } else if code == DHCP_OPT_REBINDING_T2 {
+            if opt_len != 4 { fail .InvalidPayload }
+            rebinding_t2_s = .Some(std.bytes.load_u32_be(opt, 0))
+        }
+
+        pos += opt_len
+    }
+
+    if !has_msg_type { fail .InvalidPayload }
+
+    DhcpPacket {
+        op,
+        xid,
+        secs,
+        flags,
+        client_ip,
+        your_ip,
+        server_ip,
+        client_mac,
+        message_type: msg_type,
+        server_id,
+        requested_ip,
+        subnet_mask,
+        router,
+        dns_servers,
+        dns_count,
+        lease_time_s,
+        renewal_t1_s,
+        rebinding_t2_s,
+    }
+}
+
+priv fn push_opt_ip(mut dst: [u8], pos: u64, code: u8, ip: Ipv4Addr) -> u64 fails { WireError } {
+    if pos > dst.len() || dst.len() - pos < 6 { fail .BufferTooSmall }
+    dst[pos] = code
+    dst[pos + 1] = 4
+    ip.write_to(mut dst, pos + 2)?
+    pos + 6
+}
+
+priv fn push_opt_u32(mut dst: [u8], pos: u64, code: u8, val: u32) -> u64 fails { WireError } {
+    if pos > dst.len() || dst.len() - pos < 6 { fail .BufferTooSmall }
+    dst[pos] = code
+    dst[pos + 1] = 4
+    std.bytes.store_u32_be_slice(mut dst, pos + 2, val)
+    pos + 6
+}
+
+/// Serializes `pkt` into `dst`, zero-padding to at least `DHCP_MIN_PACKET_LEN` (300 bytes).
+/// Returns the total written packet length.
+pub fn emit_dhcpv4(pkt: DhcpPacket, mut dst: [u8]) -> u64 fails { WireError } {
+    if dst.len() < DHCP_MIN_PACKET_LEN { fail .BufferTooSmall }
+    for i in 0u64..DHCP_FIXED_LEN {
+        dst[i] = 0
+    }
+    dst[0] = pkt.op
+    dst[1] = DHCP_HTYPE_ETHERNET
+    dst[2] = DHCP_HLEN_ETHERNET
+    dst[3] = 0
+    std.bytes.store_u32_be_slice(mut dst, 4, pkt.xid)
+    std.bytes.store_u16_be_slice(mut dst, 8, pkt.secs)
+    std.bytes.store_u16_be_slice(mut dst, 10, pkt.flags)
+    pkt.client_ip.write_to(mut dst, 12)?
+    pkt.your_ip.write_to(mut dst, 16)?
+    pkt.server_ip.write_to(mut dst, 20)?
+    pkt.client_mac.write_to(mut dst, 28)?
+    std.bytes.store_u32_be_slice(mut dst, 236, DHCP_MAGIC_COOKIE)
+
+    let pos: u64 = DHCP_FIXED_LEN
+
+    // Option 53: DHCP Message Type
+    if dst.len() - pos < 3 { fail .BufferTooSmall }
+    dst[pos] = DHCP_OPT_MESSAGE_TYPE
+    dst[pos + 1] = 1
+    dst[pos + 2] = pkt.message_type.to_u8()
+    pos += 3
+
+    if pkt.server_id is .Some(sid) {
+        pos = push_opt_ip(mut dst, pos, DHCP_OPT_SERVER_ID, sid)?
+    }
+    if pkt.requested_ip is .Some(req) {
+        pos = push_opt_ip(mut dst, pos, DHCP_OPT_REQUESTED_IP, req)?
+    }
+    if pkt.subnet_mask is .Some(mask) {
+        pos = push_opt_ip(mut dst, pos, DHCP_OPT_SUBNET_MASK, mask)?
+    }
+    if pkt.router is .Some(gw) {
+        pos = push_opt_ip(mut dst, pos, DHCP_OPT_ROUTER, gw)?
+    }
+    if pkt.dns_count > 0 {
+        let cnt: u64 = if pkt.dns_count.to_u64() > DHCP_MAX_DNS_SERVERS {
+            DHCP_MAX_DNS_SERVERS
+        } else {
+            pkt.dns_count.to_u64()
+        }
+        let byte_len: u64 = cnt * 4
+        if dst.len() - pos < 2 + byte_len { fail .BufferTooSmall }
+        dst[pos] = DHCP_OPT_DNS
+        dst[pos + 1] = byte_len.to_u8()
+        pos += 2
+        for i in 0u64..cnt {
+            pkt.dns_servers[i].write_to(mut dst, pos)?
+            pos += 4
+        }
+    }
+    if pkt.lease_time_s is .Some(lt) {
+        pos = push_opt_u32(mut dst, pos, DHCP_OPT_LEASE_TIME, lt)?
+    }
+    if pkt.renewal_t1_s is .Some(t1) {
+        pos = push_opt_u32(mut dst, pos, DHCP_OPT_RENEWAL_T1, t1)?
+    }
+    if pkt.rebinding_t2_s is .Some(t2) {
+        pos = push_opt_u32(mut dst, pos, DHCP_OPT_REBINDING_T2, t2)?
+    }
+
+    // Parameter Request List on client Discover/Request (Subnet Mask, Router, DNS, Lease, T1, T2)
+    if pkt.op == DHCP_OP_REQUEST && (pkt.message_type is .Discover | .Request) {
+        if dst.len() - pos < 8 { fail .BufferTooSmall }
+        dst[pos] = DHCP_OPT_PARAM_REQ_LIST
+        dst[pos + 1] = 6
+        dst[pos + 2] = DHCP_OPT_SUBNET_MASK
+        dst[pos + 3] = DHCP_OPT_ROUTER
+        dst[pos + 4] = DHCP_OPT_DNS
+        dst[pos + 5] = DHCP_OPT_LEASE_TIME
+        dst[pos + 6] = DHCP_OPT_RENEWAL_T1
+        dst[pos + 7] = DHCP_OPT_REBINDING_T2
+        pos += 8
+    }
+
+    // Option 255: End
+    if pos >= dst.len() { fail .BufferTooSmall }
+    dst[pos] = DHCP_OPT_END
+    pos += 1
+
+    while pos < DHCP_MIN_PACKET_LEN {
+        dst[pos] = DHCP_OPT_PAD
+        pos += 1
+    }
+    pos
+}
