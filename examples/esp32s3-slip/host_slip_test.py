@@ -114,39 +114,92 @@ def open_raw_serial(path: str) -> int:
     return fd
 
 
-def read_slip_frame(fd: int, timeout_s: float = 2.0) -> bytes:
+def write_all(fd: int, data: bytes, timeout_s: float = 2.0) -> None:
+    view = memoryview(data)
+    sent = 0
     deadline = time.monotonic() + timeout_s
-    buf = bytearray()
-    escaped = False
-    while time.monotonic() < deadline:
+    while sent < len(data):
         rem = max(0.01, deadline - time.monotonic())
-        r, _, _ = select.select([fd], [], [], rem)
-        if not r:
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out writing SLIP bytes ({sent}/{len(data)})")
+        _, w, _ = select.select([], [fd], [], rem)
+        if not w:
             continue
-        chunk = os.read(fd, 512)
-        if not chunk:
+        try:
+            n = os.write(fd, view[sent:])
+            if n > 0:
+                sent += n
+        except BlockingIOError:
             continue
-        for b in chunk:
+
+
+class SlipReader:
+    """Stateful RFC 1055 SLIP reader that preserves leftover bytes across back-to-back frames."""
+
+    def __init__(self, fd: int) -> None:
+        self.fd = fd
+        self._pending = bytearray()
+        self._buf = bytearray()
+        self._escaped = False
+
+    def clear(self) -> None:
+        self._pending.clear()
+        self._buf.clear()
+        self._escaped = False
+
+    def _feed_pending(self) -> bytes | None:
+        i = 0
+        n = len(self._pending)
+        while i < n:
+            b = self._pending[i]
+            i += 1
             if b == SLIP_END:
-                if len(buf) >= 20 and (buf[0] >> 4) == 4 and (buf[0] & 0x0F) >= 5:
-                    ihl = (buf[0] & 0x0F) * 4
-                    if len(buf) >= ihl and internet_checksum(bytes(buf[:ihl])) == 0:
-                        return bytes(buf)
-                buf.clear()
-                escaped = False
-            elif escaped:
-                escaped = False
+                if len(self._buf) >= 20 and (self._buf[0] >> 4) == 4 and (self._buf[0] & 0x0F) >= 5:
+                    ihl = (self._buf[0] & 0x0F) * 4
+                    if len(self._buf) >= ihl and internet_checksum(bytes(self._buf[:ihl])) == 0:
+                        frame = bytes(self._buf)
+                        self._buf.clear()
+                        self._escaped = False
+                        del self._pending[:i]
+                        return frame
+                self._buf.clear()
+                self._escaped = False
+            elif self._escaped:
+                self._escaped = False
                 if b == SLIP_ESC_END:
-                    buf.append(SLIP_END)
+                    self._buf.append(SLIP_END)
                 elif b == SLIP_ESC_ESC:
-                    buf.append(SLIP_ESC)
+                    self._buf.append(SLIP_ESC)
                 else:
-                    buf.clear()
+                    self._buf.clear()
             elif b == SLIP_ESC:
-                escaped = True
+                self._escaped = True
             else:
-                buf.append(b)
-    raise TimeoutError("Timed out waiting for SLIP IPv4 reply from ESP32-S3")
+                self._buf.append(b)
+        self._pending.clear()
+        return None
+
+    def read_frame(self, timeout_s: float = 2.0) -> bytes:
+        frame = self._feed_pending()
+        if frame is not None:
+            return frame
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            rem = max(0.01, deadline - time.monotonic())
+            r, _, _ = select.select([self.fd], [], [], rem)
+            if not r:
+                continue
+            try:
+                chunk = os.read(self.fd, 512)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                continue
+            self._pending.extend(chunk)
+            frame = self._feed_pending()
+            if frame is not None:
+                return frame
+        raise TimeoutError("Timed out waiting for SLIP IPv4 reply from ESP32-S3")
 
 
 def drain_banner(fd: int, wait_s: float = 2.2) -> str:
@@ -178,10 +231,15 @@ def main() -> int:
                 if "BLOOD_NET" in line:
                     print(line)
         # Flush any leftover text bytes on the serial line before SLIP framing
-        os.write(fd, bytes([SLIP_END]))
+        write_all(fd, bytes([SLIP_END]))
         time.sleep(0.05)
         while select.select([fd], [], [], 0.05)[0]:
-            os.read(fd, 1024)
+            try:
+                if not os.read(fd, 1024):
+                    break
+            except BlockingIOError:
+                break
+        reader = SlipReader(fd)
 
         # 1. ICMPv4 Echo Request (ping) x 3
         print("\n=== ICMPv4 Ping 10.0.0.2 (ESP32-S3 via SLIP) ===")
@@ -189,8 +247,8 @@ def main() -> int:
             payload = f"blood-ping-{seq}".encode()
             pkt = build_ipv4(1, HOST_IP, ESP_IP, build_icmp_echo(0xBEEF, seq, payload), ident=seq)
             t0 = time.monotonic()
-            os.write(fd, slip_encode(pkt))
-            reply = read_slip_frame(fd, timeout_s=2.0)
+            write_all(fd, slip_encode(pkt))
+            reply = reader.read_frame(timeout_s=2.0)
             rtt_ms = (time.monotonic() - t0) * 1000.0
 
             ver_ihl, _, total_len, _, _, ttl, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", reply[:20])
@@ -216,8 +274,8 @@ def main() -> int:
             udp = build_udp(HOST_IP, ESP_IP, 40000 + idx, 7000, msg)
             pkt = build_ipv4(17, HOST_IP, ESP_IP, udp, ident=100 + idx)
             t0 = time.monotonic()
-            os.write(fd, slip_encode(pkt))
-            reply = read_slip_frame(fd, timeout_s=2.0)
+            write_all(fd, slip_encode(pkt))
+            reply = reader.read_frame(timeout_s=2.0)
             rtt_ms = (time.monotonic() - t0) * 1000.0
 
             ver_ihl, _, total_len, _, _, _, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", reply[:20])
@@ -237,10 +295,10 @@ def main() -> int:
         trigger = b"resolve:blood-lang.org"
         udp_trig = build_udp(HOST_IP, ESP_IP, 45000, 7000, trigger)
         t0 = time.monotonic()
-        os.write(fd, slip_encode(build_ipv4(17, HOST_IP, ESP_IP, udp_trig, ident=200)))
+        write_all(fd, slip_encode(build_ipv4(17, HOST_IP, ESP_IP, udp_trig, ident=200)))
 
         # Expect ESP32-S3 to emit a real RFC 1035 DNS query to 10.0.0.1:53
-        dns_req_pkt = read_slip_frame(fd, timeout_s=2.0)
+        dns_req_pkt = reader.read_frame(timeout_s=2.0)
         ver_ihl, _, total_len, _, _, _, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", dns_req_pkt[:20])
         ihl = (ver_ihl & 0x0F) * 4
         assert internet_checksum(dns_req_pkt[:ihl]) == 0
@@ -259,10 +317,10 @@ def main() -> int:
         struct.pack_into("!H", dns_ans, 6, 1)       # ANCOUNT=1
         dns_ans.extend(struct.pack("!HHHLH4s", 0xC00C, 1, 1, 120, 4, resolved_ip))
         dns_rep_udp = build_udp(HOST_IP, ESP_IP, 53, q_sport, bytes(dns_ans))
-        os.write(fd, slip_encode(build_ipv4(17, HOST_IP, ESP_IP, dns_rep_udp, ident=201)))
+        write_all(fd, slip_encode(build_ipv4(17, HOST_IP, ESP_IP, dns_rep_udp, ident=201)))
 
         # Expect ESP32-S3 to parse the compressed DNS reply and return `OK:<4-byte-ip>` on UDP
-        final_pkt = read_slip_frame(fd, timeout_s=2.0)
+        final_pkt = reader.read_frame(timeout_s=2.0)
         rtt_ms = (time.monotonic() - t0) * 1000.0
         ver_ihl, _, total_len, _, _, _, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", final_pkt[:20])
         ihl = (ver_ihl & 0x0F) * 4
@@ -283,14 +341,14 @@ def main() -> int:
         syn_opts = struct.pack("!BBHBBBB", 2, 4, 256, 4, 2, 1, 1)
         t0 = time.monotonic()
         syn = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, 0, 0x02, options=syn_opts)
-        os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, syn, ident=300)))
-        sport, dport, sseq, sack, sflags, swin, _ = parse_tcp_ipv4(read_slip_frame(fd, timeout_s=2.0))
+        write_all(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, syn, ident=300)))
+        sport, dport, sseq, sack, sflags, swin, _ = parse_tcp_ipv4(reader.read_frame(timeout_s=2.0))
         assert sport == 7001 and dport == cport and sflags == 0x12 and sack == cseq + 1
         cseq += 1
         s_next = sseq + 1
         # Complete 3-way handshake with ACK
         ack_hs = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x10)
-        os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, ack_hs, ident=301)))
+        write_all(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, ack_hs, ident=301)))
 
         # Send 400-byte payload (> negotiated MSS=256) and receive multi-segment echo!
         tcp_msg = b"ESP32-S3-TCP-STREAM:" + bytes((i * 11 + 3) % 251 for i in range(380))
@@ -298,13 +356,13 @@ def main() -> int:
             chunk = tcp_msg[off:off + 200]
             seg = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x18, payload=chunk)
             cseq += len(chunk)
-            os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, seg, ident=302 + off)))
+            write_all(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, seg, ident=302 + off)))
 
         echoed = bytearray()
         segs_rx = 0
         deadline = time.monotonic() + 3.0
         while len(echoed) < len(tcp_msg) and time.monotonic() < deadline:
-            sp, dp, rq, ra, rf, _, rdata = parse_tcp_ipv4(read_slip_frame(fd, timeout_s=2.0))
+            sp, dp, rq, ra, rf, _, rdata = parse_tcp_ipv4(reader.read_frame(timeout_s=2.0))
             assert sp == 7001 and dp == cport
             if rdata:
                 assert rq == s_next, f"expected seq {s_next}, got {rq}"
@@ -312,22 +370,22 @@ def main() -> int:
                 s_next += len(rdata)
                 segs_rx += 1
                 ack_d = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x10)
-                os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, ack_d, ident=350 + segs_rx)))
+                write_all(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, ack_d, ident=350 + segs_rx)))
         assert bytes(echoed) == tcp_msg, f"TCP echo mismatch ({len(echoed)}/{len(tcp_msg)})"
 
         # Graceful FIN teardown
         fin_seg = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x11)
         cseq += 1
-        os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, fin_seg, ident=400)))
+        write_all(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, fin_seg, ident=400)))
         got_fin = False
         while not got_fin:
-            sp, dp, rq, ra, rf, _, _ = parse_tcp_ipv4(read_slip_frame(fd, timeout_s=2.0))
+            sp, dp, rq, ra, rf, _, _ = parse_tcp_ipv4(reader.read_frame(timeout_s=2.0))
             assert sp == 7001 and dp == cport
             if rf & 0x01:
                 s_next = rq + 1
                 got_fin = True
                 fin_ack = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x10)
-                os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, fin_ack, ident=401)))
+                write_all(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, fin_ack, ident=401)))
         rtt_ms = (time.monotonic() - t0) * 1000.0
         print(f"  TCP echo verified: {len(echoed)} bytes across {segs_rx} segment(s) + clean FIN teardown ({rtt_ms:.2f} ms)")
 
