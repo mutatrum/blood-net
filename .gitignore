@@ -8,5 +8,10 @@ examples/esp32s3-slip/idf_app/build/
 examples/esp32s3-slip/idf_app/sdkconfig
 examples/esp32s3-slip/idf_app/sdkconfig.old
 examples/esp32s3-slip/blood_net_slip.h
+examples/esp32s3-wifi/idf_app/build/
+examples/esp32s3-wifi/idf_app/sdkconfig
+examples/esp32s3-wifi/idf_app/sdkconfig.old
+examples/esp32s3-wifi/idf_app/sdkconfig.local
+examples/esp32s3-wifi/blood_net_wifi.h
 examples/linux-tap/blood_net_tap
 

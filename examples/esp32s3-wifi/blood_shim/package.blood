@@ -1,0 +1,23 @@
+/// ESP32-S3 raw-L2 Wi-Fi (`Medium.Ethernet`, bypassing lwIP) staticlib shim over `blood_net`.
+Package {
+    name: "blood_net_wifi"
+    version: "0.1.0"
+    src: "."
+    deps: [
+        Dep { name: "blood_net", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "blood_net_wifi_run",
+            "esp_wifi_get_mac_bytes",
+            "esp_wifi_link_up",
+            "esp_wifi_rx_pop",
+            "esp_wifi_tx_frame",
+            "esp_wifi_connect_sta",
+            "esp_console_read_line",
+            "esp_console_write",
+            "esp_now_ms",
+            "esp_delay_ms",
+        ]
+    }
+}

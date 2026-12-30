@@ -344,7 +344,10 @@ priv fn handle_rx_frame(
                     if !arp.src_ip.is_unspecified() {
                         iface.arp.insert(arp.src_ip, arp.src_mac, now_ms)
                     }
-                    if arp.operation is .Request && arp.dst_ip == iface.config.ip_cidr.addr {
+                    if arp.operation is .Request
+                        && !iface.config.ip_cidr.addr.is_unspecified()
+                        && !arp.dst_ip.is_unspecified()
+                        && arp.dst_ip == iface.config.ip_cidr.addr {
                         stage_arp_reply(mut iface, local_mac, arp.src_mac, arp.src_ip)
                     }
                     false

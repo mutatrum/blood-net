@@ -1,0 +1,18 @@
+menu "blood-net Wi-Fi Configuration"
+
+    config BLOOD_WIFI_SSID
+        string "Optional default Wi-Fi SSID (leave empty to configure via serial console)"
+        default ""
+        help
+            Optional SSID for automatic STA association at boot. Leave empty in tracked
+            configs and use either a gitignored sdkconfig.local or the interactive
+            'wifi <ssid> [password]' serial console command.
+
+    config BLOOD_WIFI_PASSWORD
+        string "Optional default Wi-Fi password"
+        default ""
+        help
+            Optional WPA2/WPA3 password matching CONFIG_BLOOD_WIFI_SSID. Leave empty for
+            open networks or runtime serial provisioning.
+
+endmenu

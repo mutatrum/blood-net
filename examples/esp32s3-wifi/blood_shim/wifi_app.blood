@@ -1,0 +1,1015 @@
+/// ESP32-S3 raw-L2 Wi-Fi (`Medium.Ethernet`) `NetDriver` + live DHCPv4/ARP/DNS/ICMP/UDP/TCP app.
+/// Bypasses lwIP completely: raw 802.3 Ethernet frames come from ESP-IDF's Wi-Fi RX ring
+/// and go out via `esp_wifi_internal_tx`.
+namespace blood_net_wifi
+
+extern service EspWifiIo {
+    fn get_mac(mut dst: [u8]) -> u64 = "esp_wifi_get_mac_bytes";
+    fn link_up() -> u64 = "esp_wifi_link_up";
+    fn rx_pop(mut dst: [u8]) -> u64 = "esp_wifi_rx_pop";
+    fn tx_frame(src: [u8]) -> u64 = "esp_wifi_tx_frame";
+    fn connect_sta(ssid: [u8], pass: [u8]) -> u64 = "esp_wifi_connect_sta";
+    fn console_read_line(mut dst: [u8]) -> u64 = "esp_console_read_line";
+    fn console_write(src: [u8]) -> u64 = "esp_console_write";
+    fn now_ms() -> u64 = "esp_now_ms";
+    fn delay_ms(ms: u64) = "esp_delay_ms";
+}
+
+priv const WIFI_RX_SLOTS: u64 = 2
+priv const WIFI_TX_MAX_RETRIES: u64 = 8
+priv const WIFI_HTTP_TIMEOUT_MS: u64 = 15_000
+priv const WIFI_HTTP_PREVIEW_CAP: u64 = 1536
+
+priv struct WifiRxSlot {
+    priv data: [u8; 1536]
+    priv len: u64
+}
+
+priv fn empty_wifi_rx_slot() -> WifiRxSlot {
+    WifiRxSlot { data: [0; 1536], len: 0 }
+}
+
+/// Sans-I/O `Medium.Ethernet` Wi-Fi driver bridging raw 802.3 Ethernet frames between the
+/// C Wi-Fi RX ring / TX hook and `blood_net.iface.Interface`.
+pub struct WifiDriver {
+    priv caps: blood_net.driver.Capabilities
+    priv link_is_up: bool
+    priv rx_slots: [WifiRxSlot; 2]
+    priv rx_head: u64
+    priv rx_tail: u64
+    priv rx_count: u64
+    priv rx_leased: bool
+    priv tx_buf: [u8; 1536]
+    priv tx_len: u64
+    priv tx_leased: bool
+    priv tx_retries: u64
+}
+
+@inline(never)
+pub fn WifiDriver.new(mac: blood_net.wire.MacAddr) -> WifiDriver {
+    WifiDriver {
+        caps: blood_net.driver.Capabilities {
+            medium: .Ethernet,
+            max_transmission_unit: blood_net.driver.DEFAULT_IP_MTU,
+            mac_addr: .Some(mac),
+            max_burst_size: .Some(WIFI_RX_SLOTS),
+        },
+        link_is_up: false,
+        rx_slots: [
+            empty_wifi_rx_slot(),
+            empty_wifi_rx_slot(),
+        ],
+        rx_head: 0,
+        rx_tail: 0,
+        rx_count: 0,
+        rx_leased: false,
+        tx_buf: [0; 1536],
+        tx_len: 0,
+        tx_leased: false,
+        tx_retries: 0,
+    }
+}
+
+pub fn WifiDriver.set_link_up(mut d: WifiDriver, up: bool) {
+    if !up && d.link_is_up {
+        d.rx_head = 0
+        d.rx_tail = 0
+        d.rx_count = 0
+        d.tx_len = 0
+        d.tx_retries = 0
+    }
+    d.link_is_up = up
+}
+
+pub fn WifiDriver.has_rx_space(d: WifiDriver) -> bool {
+    !d.rx_leased && d.rx_count < WIFI_RX_SLOTS
+}
+
+pub fn WifiDriver.push_rx_frame(mut d: WifiDriver, frame: [u8]) -> bool {
+    if d.rx_leased || d.rx_count >= WIFI_RX_SLOTS || frame.len() == 0 || frame.len() > blood_net.driver.FRAME_SLOT_LEN {
+        return false
+    }
+    let idx: u64 = d.rx_tail
+    let n: u64 = frame.len()
+    let _ = std.slice.copy_bytes(mut d.rx_slots[idx].data[0..n], frame)
+    d.rx_slots[idx].len = n
+    d.rx_tail = (idx + 1) % WIFI_RX_SLOTS
+    d.rx_count += 1
+    true
+}
+
+pub fn WifiDriver.has_tx_pending(d: WifiDriver) -> bool {
+    d.tx_len > 0
+}
+
+pub fn WifiDriver.tx_pending_slice(d: WifiDriver) -> [u8] {
+    d.tx_buf[0..d.tx_len]
+}
+
+pub fn WifiDriver.tx_clear(mut d: WifiDriver) {
+    d.tx_len = 0
+    d.tx_retries = 0
+}
+
+/// Records a transient TX backpressure (`ESP_ERR_NO_MEM`); drops the frame after bounded retries.
+pub fn WifiDriver.tx_note_backpressure(mut d: WifiDriver) -> bool {
+    d.tx_retries += 1
+    if d.tx_retries >= WIFI_TX_MAX_RETRIES {
+        d.tx_len = 0
+        d.tx_retries = 0
+        return false
+    }
+    true
+}
+
+impl blood_net.driver.NetDriver for WifiDriver {
+    fn capabilities(d: WifiDriver) -> blood_net.driver.Capabilities { d.caps }
+    fn medium(d: WifiDriver) -> blood_net.driver.Medium { d.caps.medium }
+    fn mtu(d: WifiDriver) -> u64 { d.caps.max_transmission_unit }
+    fn mac_addr(d: WifiDriver) -> Option<blood_net.wire.MacAddr> { d.caps.mac_addr }
+    fn link_state(d: WifiDriver) -> blood_net.driver.LinkState {
+        if d.link_is_up { .Up } else { .Down }
+    }
+
+    fn rx_poll(mut d: WifiDriver) -> Option<blood_net.driver.RxToken> {
+        if d.rx_leased || d.rx_count == 0 {
+            return .None
+        }
+        let idx: u64 = d.rx_head
+        let frame_len: u64 = d.rx_slots[idx].len
+        d.rx_leased = true
+        .Some(blood_net.driver.RxToken.new(idx, frame_len))
+    }
+
+    fn rx_bytes(d: WifiDriver, tok: blood_net.driver.RxToken) -> [u8] {
+        d.rx_slots[tok.slot()].data[0..tok.len()]
+    }
+
+    fn rx_release(mut d: WifiDriver, move tok: blood_net.driver.RxToken) {
+        let _ = tok.into_parts()
+        d.rx_head = (d.rx_head + 1) % WIFI_RX_SLOTS
+        d.rx_count -= 1
+        d.rx_leased = false
+    }
+
+    fn tx_poll(mut d: WifiDriver, len: u64) -> Option<blood_net.driver.TxToken> {
+        let max_len: u64 = blood_net.driver.max_frame_len(d.caps)
+        if !d.link_is_up || d.tx_leased || d.tx_len > 0 || len > max_len || len > blood_net.driver.FRAME_SLOT_LEN {
+            return .None
+        }
+        d.tx_leased = true
+        .Some(blood_net.driver.TxToken.new(0, max_len))
+    }
+
+    fn tx_consume(
+        mut d: WifiDriver,
+        move tok: blood_net.driver.TxToken,
+        len: u64,
+        f: (mut [u8]) -> u64
+    ) -> bool {
+        let (_slot, cap) = tok.into_parts()
+        d.tx_leased = false
+        if len > cap || len > blood_net.driver.FRAME_SLOT_LEN {
+            return false
+        }
+        let written: u64 = f(mut d.tx_buf[0..len])
+        if written == 0 || written > len {
+            return false
+        }
+        d.tx_len = written
+        d.tx_retries = 0
+        true
+    }
+
+    fn tx_cancel(mut d: WifiDriver, move tok: blood_net.driver.TxToken) {
+        let _ = tok.into_parts()
+        d.tx_leased = false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Console formatting & parsing helpers (fixed-size buffers, zero heap allocs)
+// ---------------------------------------------------------------------------
+
+priv fn con_write(msg: [u8]) needs { EspWifiIo } {
+    if msg.len() > 0 {
+        let _ = EspWifiIo.console_write(msg)
+    }
+}
+
+priv fn con_write_str(s: str) needs { EspWifiIo } {
+    let bs: [u8] = std.bytes.of_str(s)
+    if bs.len() > 0 {
+        let _ = EspWifiIo.console_write(bs)
+    }
+}
+
+priv fn append_bytes(mut dst: [u8], pos: u64, src: [u8]) -> u64 {
+    let avail: u64 = if pos < dst.len() { dst.len() - pos } else { 0 }
+    let n: u64 = if src.len() < avail { src.len() } else { avail }
+    if n > 0 {
+        let _ = std.slice.copy_bytes(mut dst[pos..pos + n], src[0..n])
+    }
+    pos + n
+}
+
+priv fn append_u64_dec(mut dst: [u8], pos: u64, val: u64) -> u64 {
+    let tmp: [u8; 20] = [0; 20]
+    let len: u64 = 0
+    let v: u64 = val
+    if v == 0 {
+        tmp[0] = '0'
+        len = 1
+    } else {
+        while v > 0 && len < 20 {
+            tmp[len] = (48u64 + (v % 10)).to_u8()
+            v = v / 10
+            len += 1
+        }
+    }
+    let out: u64 = pos
+    let i: u64 = len
+    while i > 0 && out < dst.len() {
+        i -= 1
+        dst[out] = tmp[i]
+        out += 1
+    }
+    out
+}
+
+priv fn hex_nibble(n: u8) -> u8 {
+    if n < 10 { (48u64 + n.to_u64()).to_u8() } else { (97u64 + (n - 10).to_u64()).to_u8() }
+}
+
+priv fn append_mac(mut dst: [u8], pos: u64, mac: blood_net.wire.MacAddr) -> u64 {
+    let out: u64 = pos
+    for i in 0u64..6 {
+        if i > 0 && out < dst.len() {
+            dst[out] = ':'
+            out += 1
+        }
+        let b: u8 = mac.bytes[i]
+        if out + 2 <= dst.len() {
+            dst[out] = hex_nibble(b >> 4)
+            dst[out + 1] = hex_nibble(b & 0x0F)
+            out += 2
+        }
+    }
+    out
+}
+
+priv fn append_ip(mut dst: [u8], pos: u64, ip: blood_net.wire.Ipv4Addr) -> u64 {
+    let out: u64 = pos
+    for i in 0u64..4 {
+        if i > 0 && out < dst.len() {
+            dst[out] = '.'
+            out += 1
+        }
+        out = append_u64_dec(mut dst, out, ip.octets[i].to_u64())
+    }
+    out
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn trim_line(buf: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = buf.len()
+    while start < end && (buf[start] == ' ' || buf[start] == '\t' || buf[start] == '\r' || buf[start] == '\n') {
+        start += 1
+    }
+    while end > start && (buf[end - 1] == ' ' || buf[end - 1] == '\t' || buf[end - 1] == '\r' || buf[end - 1] == '\n') {
+        end -= 1
+    }
+    buf[start..end]
+}
+
+/// Splits `s` into `(first_token, remainder_trimmed)` on ASCII space/tab.
+priv fn split_word(s: [u8]) -> ([u8], [u8]) {
+    let i: u64 = 0
+    while i < s.len() && s[i] != ' ' && s[i] != '\t' {
+        i += 1
+    }
+    let head: [u8] = s[0..i]
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t') {
+        i += 1
+    }
+    (head, s[i..s.len()])
+}
+
+priv fn parse_u16_ascii(bs: [u8]) -> Option<u16> {
+    if bs.len() == 0 || bs.len() > 5 { return .None }
+    let acc: u64 = 0
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+        if acc > 65535 { return .None }
+    }
+    if acc == 0 { .None } else { .Some(acc.to_u16()) }
+}
+
+priv fn parse_ipv4_ascii(bs: [u8]) -> Option<blood_net.wire.Ipv4Addr> {
+    let octs: [u8; 4] = [0; 4]
+    let part: u64 = 0
+    let acc: u64 = 0
+    let digits: u64 = 0
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == '.' {
+            if digits == 0 || part >= 3 { return .None }
+            octs[part] = acc.to_u8()
+            part += 1
+            acc = 0
+            digits = 0
+        } else if b >= '0' && b <= '9' {
+            acc = acc * 10 + (b - '0').to_u64()
+            if acc > 255 { return .None }
+            digits += 1
+        } else {
+            return .None
+        }
+    }
+    if part != 3 || digits == 0 { return .None }
+    octs[3] = acc.to_u8()
+    .Some(blood_net.wire.Ipv4Addr.new(octs[0], octs[1], octs[2], octs[3]))
+}
+
+// ---------------------------------------------------------------------------
+// Active HTTP/1.0 GET job state machine
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum HttpPhase {
+    Idle
+    ResolvingDns
+    Connecting
+    Reading
+}
+
+priv struct HttpJob {
+    priv phase: HttpPhase
+    priv host: [u8; 128]
+    priv host_len: u64
+    priv path: [u8; 128]
+    priv path_len: u64
+    priv port: u16
+    priv target_ip: blood_net.wire.Ipv4Addr
+    priv started_ms: u64
+    priv bytes_rx: u64
+    priv preview_printed: u64
+    priv next_port: u16
+    priv req_sent: bool
+}
+
+@inline(never)
+priv fn HttpJob.new() -> HttpJob {
+    HttpJob {
+        phase: .Idle,
+        host: [0; 128],
+        host_len: 0,
+        path: [0; 128],
+        path_len: 0,
+        port: 80,
+        target_ip: blood_net.wire.Ipv4Addr.unspecified(),
+        started_ms: 0,
+        bytes_rx: 0,
+        preview_printed: 0,
+        next_port: 49200,
+        req_sent: false,
+    }
+}
+
+priv fn take_http_port(mut job: HttpJob) -> u16 {
+    let p: u16 = job.next_port
+    job.next_port = if p >= 60000 { 49200 } else { p + 1 }
+    p
+}
+
+priv fn dhcp_state_bytes(st: blood_net.socket.DhcpState) -> [u8] {
+    match st {
+        .Discovering => b"Discovering"
+        .Requesting => b"Requesting"
+        .Bound => b"Bound"
+        .Renewing => b"Renewing"
+        .Rebinding => b"Rebinding"
+    }
+}
+
+priv fn tcp_state_bytes(st: blood_net.socket.TcpState) -> [u8] {
+    match st {
+        .Closed => b"Closed"
+        .Listen => b"Listen"
+        .SynSent => b"SynSent"
+        .SynReceived => b"SynReceived"
+        .Established => b"Established"
+        .FinWait1 => b"FinWait1"
+        .FinWait2 => b"FinWait2"
+        .CloseWait => b"CloseWait"
+        .Closing => b"Closing"
+        .LastAck => b"LastAck"
+        .TimeWait => b"TimeWait"
+    }
+}
+
+@inline(never)
+priv fn print_help() needs { EspWifiIo } {
+    con_write_str("blood-net ESP32-S3 Wi-Fi commands:\n")
+    con_write_str("  help                       Show this help\n")
+    con_write_str("  status                     Show MAC, link, DHCP, IP/GW/DNS, counters\n")
+    con_write_str("  wifi <ssid> [password]     Connect to Wi-Fi AP (STA mode)\n")
+    con_write_str("  dhcp                       Restart DHCPv4 discovery\n")
+    con_write_str("  dns <domain>               Resolve A record via pure-Blood DNS\n")
+    con_write_str("  http <host> [port] [path]  HTTP/1.0 GET via pure-Blood DNS + TCP\n")
+}
+
+@inline(never)
+priv fn print_dhcp_configured(cfg: blood_net.socket.DhcpConfig) needs { EspWifiIo } {
+    let line: [u8; 192] = [0; 192]
+    let p: u64 = 0
+    p = append_bytes(mut line, p, b"BLOOD_NET_WIFI_DHCP ip=")
+    p = append_ip(mut line, p, cfg.ip_cidr.addr)
+    p = append_bytes(mut line, p, b"/")
+    p = append_u64_dec(mut line, p, cfg.ip_cidr.prefix_len.to_u64())
+    p = append_bytes(mut line, p, b" gw=")
+    match cfg.gateway {
+        .Some(gw) => p = append_ip(mut line, p, gw)
+        .None => p = append_bytes(mut line, p, b"none")
+    }
+    p = append_bytes(mut line, p, b" dns=")
+    if cfg.dns_count > 0 {
+        p = append_ip(mut line, p, cfg.dns_servers[0])
+    } else {
+        p = append_bytes(mut line, p, b"1.1.1.1")
+    }
+    p = append_bytes(mut line, p, b" lease_s=")
+    p = append_u64_dec(mut line, p, cfg.lease_time_s.to_u64())
+    p = append_bytes(mut line, p, b"\n")
+    con_write(line[0..p])
+}
+
+@inline(never)
+priv fn print_status(
+    mac: blood_net.wire.MacAddr,
+    link_up: bool,
+    iface: blood_net.iface.Interface,
+    dhcp: blood_net.socket.DhcpClient,
+    dns_server: blood_net.wire.Ipv4Addr,
+    rx_total: u64,
+    tx_total: u64,
+    tx_drops: u64,
+    tcp_echo_st: blood_net.socket.TcpState
+) needs { EspWifiIo } {
+    let cfg: blood_net.iface.InterfaceConfig = iface.config()
+    let line: [u8; 256] = [0; 256]
+    let p: u64 = 0
+    p = append_bytes(mut line, p, b"STATUS mac=")
+    p = append_mac(mut line, p, mac)
+    p = append_bytes(mut line, p, b" link=")
+    let link_lbl: [u8] = if link_up { b"up" } else { b"down" }
+    p = append_bytes(mut line, p, link_lbl)
+    p = append_bytes(mut line, p, b" dhcp=")
+    p = append_bytes(mut line, p, dhcp_state_bytes(dhcp.state()))
+    p = append_bytes(mut line, p, b" ip=")
+    p = append_ip(mut line, p, cfg.ip_cidr.addr)
+    p = append_bytes(mut line, p, b"/")
+    p = append_u64_dec(mut line, p, cfg.ip_cidr.prefix_len.to_u64())
+    p = append_bytes(mut line, p, b" gw=")
+    match cfg.gateway {
+        .Some(gw) => p = append_ip(mut line, p, gw)
+        .None => p = append_bytes(mut line, p, b"none")
+    }
+    p = append_bytes(mut line, p, b" dns=")
+    p = append_ip(mut line, p, dns_server)
+    p = append_bytes(mut line, p, b" rx=")
+    p = append_u64_dec(mut line, p, rx_total)
+    p = append_bytes(mut line, p, b" tx=")
+    p = append_u64_dec(mut line, p, tx_total)
+    p = append_bytes(mut line, p, b" tx_drop=")
+    p = append_u64_dec(mut line, p, tx_drops)
+    p = append_bytes(mut line, p, b" tcp7001=")
+    p = append_bytes(mut line, p, tcp_state_bytes(tcp_echo_st))
+    p = append_bytes(mut line, p, b"\n")
+    con_write(line[0..p])
+}
+
+@inline(never)
+priv fn send_http_request(
+    mut sockets: blood_net.socket.SocketSet,
+    h_http: blood_net.socket.SocketHandle,
+    job: HttpJob
+) -> bool {
+    let req: [u8; 320] = [0; 320]
+    let p: u64 = 0
+    p = append_bytes(mut req, p, b"GET ")
+    p = append_bytes(mut req, p, job.path[0..job.path_len])
+    p = append_bytes(mut req, p, b" HTTP/1.0\r\nHost: ")
+    p = append_bytes(mut req, p, job.host[0..job.host_len])
+    p = append_bytes(mut req, p, b"\r\nUser-Agent: blood-net/0.1\r\nConnection: close\r\n\r\n")
+    let sent_opt: Option<u64> = try sockets.tcp_send(h_http, req[0..p])
+    if sent_opt is .Some(n) && n == p { true } else { false }
+}
+
+@inline(never)
+priv fn start_http_connect(
+    mut sockets: blood_net.socket.SocketSet,
+    h_http: blood_net.socket.SocketHandle,
+    mut job: HttpJob,
+    now_ms: u64
+) needs { EspWifiIo } {
+    let aborted_opt: Option<()> = try sockets.tcp_abort(h_http)
+    let _ = aborted_opt is .Some(_)
+    let local_port: u16 = take_http_port(mut job)
+    let remote = blood_net.wire.IpEndpoint.new(job.target_ip, job.port)
+    let iss: u32 = ((now_ms & 0xFFFF_FFFF) ^ 0x424C_4F44).to_u32()
+    let ok_opt: Option<()> = try sockets.tcp_connect(h_http, local_port, remote, iss)
+    if ok_opt is .Some(_) {
+        job.phase = .Connecting
+        job.req_sent = false
+        job.bytes_rx = 0
+        job.preview_printed = 0
+        job.started_ms = now_ms
+        let line: [u8; 96] = [0; 96]
+        let p: u64 = append_bytes(mut line, 0, b"HTTP connecting to ")
+        p = append_ip(mut line, p, job.target_ip)
+        p = append_bytes(mut line, p, b":")
+        p = append_u64_dec(mut line, p, job.port.to_u64())
+        p = append_bytes(mut line, p, b"\n")
+        con_write(line[0..p])
+    } else {
+        con_write_str("HTTP error: tcp_connect failed\n")
+        job.phase = .Idle
+    }
+}
+
+@inline(never)
+priv fn handle_console_command(
+    raw_line: [u8],
+    now_ms: u64,
+    mac: blood_net.wire.MacAddr,
+    link_up: bool,
+    mut iface: blood_net.iface.Interface,
+    mut dhcp: blood_net.socket.DhcpClient,
+    mut dns: blood_net.socket.DnsClient,
+    mut sockets: blood_net.socket.SocketSet,
+    h_tcp_echo: blood_net.socket.SocketHandle,
+    h_tcp_http: blood_net.socket.SocketHandle,
+    dns_server: blood_net.wire.Ipv4Addr,
+    mut active_dns: Option<blood_net.socket.DnsQueryHandle>,
+    mut dns_for_http: bool,
+    mut http_job: HttpJob,
+    rx_total: u64,
+    tx_total: u64,
+    tx_drops: u64
+) needs { EspWifiIo } {
+    let line: [u8] = trim_line(raw_line)
+    if line.len() == 0 { return }
+    let (cmd, rest) = split_word(line)
+
+    if bytes_eq(cmd, b"help") || bytes_eq(cmd, b"?") {
+        print_help()
+        return
+    }
+    if bytes_eq(cmd, b"status") {
+        let echo_st: blood_net.socket.TcpState = sockets.tcp_state(h_tcp_echo)
+        print_status(mac, link_up, iface, dhcp, dns_server, rx_total, tx_total, tx_drops, echo_st)
+        return
+    }
+    if bytes_eq(cmd, b"dhcp") {
+        iface.apply_dhcp(.Deconfigured)
+        dhcp.reset(now_ms)
+        con_write_str("DHCP reset -> Discovering\n")
+        return
+    }
+    if bytes_eq(cmd, b"wifi") {
+        let (ssid, pass_raw) = split_word(rest)
+        if ssid.len() == 0 || ssid.len() > 32 {
+            con_write_str("Usage: wifi <ssid> [password]\n")
+            return
+        }
+        let pass: [u8] = trim_line(pass_raw)
+        if pass.len() > 64 {
+            con_write_str("Wi-Fi password too long (max 64 bytes)\n")
+            return
+        }
+        let ok: u64 = EspWifiIo.connect_sta(ssid, pass)
+        if ok != 0 {
+            con_write_str("Wi-Fi connecting...\n")
+        } else {
+            con_write_str("Wi-Fi connect request failed\n")
+        }
+        return
+    }
+    if bytes_eq(cmd, b"dns") {
+        let (domain, _) = split_word(rest)
+        if domain.len() == 0 {
+            con_write_str("Usage: dns <domain>\n")
+            return
+        }
+        if iface.config().ip_cidr.addr.is_unspecified() {
+            con_write_str("DNS error: waiting for DHCP IP address\n")
+            return
+        }
+        if active_dns is .Some(prev) {
+            dns.cancel(prev)
+            active_dns = .None
+        }
+        let .Ok(qh) = try dns.start_query(dns_server, domain, now_ms) else {
+            con_write_str("DNS query failed (invalid domain or table full)\n")
+            return
+        }
+        active_dns = .Some(qh)
+        dns_for_http = false
+        con_write_str("DNS query sent\n")
+        return
+    }
+    if bytes_eq(cmd, b"http") {
+        let (host, after_host) = split_word(rest)
+        if host.len() == 0 || host.len() > 128 {
+            con_write_str("Usage: http <host> [port] [path]\n")
+            return
+        }
+        if iface.config().ip_cidr.addr.is_unspecified() {
+            con_write_str("HTTP error: waiting for DHCP IP address\n")
+            return
+        }
+        let port: u16 = 80
+        let path_slice: [u8] = b"/"
+        let (tok2, tok3) = split_word(after_host)
+        if tok2.len() > 0 {
+            if tok2[0] == '/' {
+                path_slice = tok2
+            } else if parse_u16_ascii(tok2) is .Some(p_val) {
+                port = p_val
+                let (p_tok, _) = split_word(tok3)
+                if p_tok.len() > 0 {
+                    path_slice = p_tok
+                }
+            }
+        }
+        if path_slice.len() > 128 {
+            con_write_str("HTTP error: path too long\n")
+            return
+        }
+        let _ = std.slice.copy_bytes(mut http_job.host[0..host.len()], host)
+        http_job.host_len = host.len()
+        let _ = std.slice.copy_bytes(mut http_job.path[0..path_slice.len()], path_slice)
+        http_job.path_len = path_slice.len()
+        http_job.port = port
+        http_job.started_ms = now_ms
+
+        if parse_ipv4_ascii(host) is .Some(ip) {
+            http_job.target_ip = ip
+            start_http_connect(mut sockets, h_tcp_http, mut http_job, now_ms)
+        } else {
+            if active_dns is .Some(prev) {
+                dns.cancel(prev)
+                active_dns = .None
+            }
+            let .Ok(qh) = try dns.start_query(dns_server, host, now_ms) else {
+                con_write_str("HTTP error: DNS query failed\n")
+                http_job.phase = .Idle
+                return
+            }
+            active_dns = .Some(qh)
+            dns_for_http = true
+            http_job.phase = .ResolvingDns
+            con_write_str("HTTP resolving DNS...\n")
+        }
+        return
+    }
+
+    con_write_str("Unknown command (type 'help')\n")
+}
+
+@inline(never)
+priv fn service_http_job(
+    now_ms: u64,
+    mut sockets: blood_net.socket.SocketSet,
+    h_tcp_http: blood_net.socket.SocketHandle,
+    mut job: HttpJob
+) needs { EspWifiIo } {
+    if job.phase is .Idle || job.phase is .ResolvingDns {
+        return
+    }
+    if now_ms >= job.started_ms + WIFI_HTTP_TIMEOUT_MS {
+        let aborted_opt: Option<()> = try sockets.tcp_abort(h_tcp_http)
+        let _ = aborted_opt is .Some(_)
+        con_write_str("\nHTTP timeout\n")
+        job.phase = .Idle
+        return
+    }
+
+    let st: blood_net.socket.TcpState = sockets.tcp_state(h_tcp_http)
+    if job.phase is .Connecting {
+        if st is .Established {
+            if !job.req_sent {
+                if send_http_request(mut sockets, h_tcp_http, job) {
+                    job.req_sent = true
+                    job.phase = .Reading
+                }
+            }
+        } else if st is .Closed {
+            con_write_str("HTTP connection refused/reset\n")
+            job.phase = .Idle
+        }
+        return
+    }
+
+    // Phase: Reading (drain all available bytes before closing on peer FIN)
+    let rx_buf: [u8; 512] = [0; 512]
+    let drained_any: bool = false
+    let iters: u64 = 0
+    while iters < 8 {
+        let chunk_opt: Option<u64> = try sockets.tcp_recv(h_tcp_http, mut rx_buf)
+        let .Some(n) = chunk_opt else { break }
+        if n == 0 { break }
+        drained_any = true
+        job.bytes_rx += n
+        if job.preview_printed < WIFI_HTTP_PREVIEW_CAP {
+            let rem: u64 = WIFI_HTTP_PREVIEW_CAP - job.preview_printed
+            let show_n: u64 = if n < rem { n } else { rem }
+            con_write(rx_buf[0..show_n])
+            job.preview_printed += show_n
+        }
+        iters += 1
+    }
+
+    if !drained_any && st is .CloseWait {
+        let close_opt: Option<()> = try sockets.tcp_close(h_tcp_http)
+        let _ = close_opt is .Some(_)
+    } else if !drained_any && (st is .Closed || st is .TimeWait) {
+        let summary: [u8; 96] = [0; 96]
+        let p: u64 = append_bytes(mut summary, 0, b"\nHTTP_DONE bytes=")
+        p = append_u64_dec(mut summary, p, job.bytes_rx)
+        p = append_bytes(mut summary, p, b"\n")
+        con_write(summary[0..p])
+        job.phase = .Idle
+    }
+}
+
+@inline(never)
+priv fn run_wifi_main() needs { EspWifiIo } {
+    // 1. Read hardware MAC address from ESP32-S3 Wi-Fi STA interface
+    let mac_raw: [u8; 6] = [0; 6]
+    let _ = EspWifiIo.get_mac(mut mac_raw)
+    let our_mac = blood_net.wire.MacAddr.new(
+        mac_raw[0], mac_raw[1], mac_raw[2], mac_raw[3], mac_raw[4], mac_raw[5]
+    )
+
+    let banner: [u8; 128] = [0; 128]
+    let bp: u64 = append_bytes(mut banner, 0, b"\nBLOOD_NET_ESP32S3_WIFI_READY mac=")
+    bp = append_mac(mut banner, bp, our_mac)
+    bp = append_bytes(mut banner, bp, b" udp_echo=7000 tcp_echo=7001\n")
+    con_write(banner[0..bp])
+    con_write_str("Type 'help' on serial console for commands.\n")
+
+    // 2. Initialize pure-Blood network stack (starts unconfigured 0.0.0.0/0 for DHCPv4)
+    let uncfg_cidr = blood_net.wire.Ipv4Cidr {
+        addr: blood_net.wire.Ipv4Addr.unspecified(),
+        prefix_len: 0,
+    }
+    let iface = blood_net.iface.Interface.new(
+        blood_net.iface.InterfaceConfig.ethernet(our_mac, uncfg_cidr, .None)
+    )
+    let drv = WifiDriver.new(our_mac)
+    let sockets = blood_net.socket.SocketSet.new(5)
+
+    let .Ok(h_dhcp) = try sockets.add_udp(blood_net.socket.UdpSocket.new(1024, 2, 512, 2)) else { return }
+    let .Ok(_) = try sockets.udp_bind(h_dhcp, blood_net.wire.DHCP_CLIENT_PORT) else { return }
+
+    let .Ok(h_dns) = try sockets.add_udp(blood_net.socket.UdpSocket.new(512, 2, 256, 2)) else { return }
+    let .Ok(_) = try sockets.udp_bind(h_dns, 5300) else { return }
+
+    let .Ok(h_udp_echo) = try sockets.add_udp(blood_net.socket.UdpSocket.new(1536, 2, 1536, 2)) else { return }
+    let .Ok(_) = try sockets.udp_bind(h_udp_echo, 7000) else { return }
+
+    let echo_iss: u32 = 0x1020_3040
+    let .Ok(h_tcp_echo) = try sockets.add_tcp(blood_net.socket.TcpSocket.new(2048, 2048)) else { return }
+    let tcp_listen_ok: Option<()> = try sockets.tcp_listen(h_tcp_echo, 7001, echo_iss)
+    if tcp_listen_ok is .None { return }
+
+    let .Ok(h_tcp_http) = try sockets.add_tcp(blood_net.socket.TcpSocket.new(4096, 1024)) else { return }
+
+    let seed_ms: u64 = EspWifiIo.now_ms()
+    let xid_seed: u32 = ((our_mac.bytes[4].to_u64() << 24)
+        | (our_mac.bytes[5].to_u64() << 16)
+        | (seed_ms & 0xFFFF)).to_u32()
+    let dhcp = blood_net.socket.DhcpClient.new(our_mac, xid_seed)
+    let dns = blood_net.socket.DnsClient.new(((xid_seed & 0xFFFF) ^ 0x5A3C).to_u16())
+    let dns_server = blood_net.wire.Ipv4Addr.new(1, 1, 1, 1)
+    let active_dns: Option<blood_net.socket.DnsQueryHandle> = .None
+    let dns_for_http: bool = false
+    let http_job = HttpJob.new()
+
+    let was_link_up: bool = false
+    let rx_total: u64 = 0
+    let tx_total: u64 = 0
+    let tx_drops: u64 = 0
+
+    let frame_scratch: [u8; 1536] = [0; 1536]
+    let udp_scratch: [u8; 1536] = [0; 1536]
+    let tcp_scratch: [u8; 512] = [0; 512]
+    let cmd_buf: [u8; 256] = [0; 256]
+
+    while true {
+        let now_ms: u64 = EspWifiIo.now_ms()
+        let link_up: bool = EspWifiIo.link_up() != 0
+
+        // 1. Handle Wi-Fi STA link transitions cleanly
+        if link_up != was_link_up {
+            was_link_up = link_up
+            drv.set_link_up(link_up)
+            if link_up {
+                con_write_str("BLOOD_NET_WIFI_LINK up -> starting DHCPv4\n")
+                iface.apply_dhcp(.Deconfigured)
+                dhcp.reset(now_ms)
+            } else {
+                con_write_str("BLOOD_NET_WIFI_LINK down\n")
+                iface.apply_dhcp(.Deconfigured)
+                dhcp.reset(now_ms)
+                let aborted_opt: Option<()> = try sockets.tcp_abort(h_tcp_http)
+                let _ = aborted_opt is .Some(_)
+                http_job.phase = .Idle
+            }
+        }
+
+        // 2. Drain C Wi-Fi RX ring into Blood's WifiDriver
+        let drained: u64 = 0
+        while link_up && drv.has_rx_space() && drained < 4 {
+            let n: u64 = EspWifiIo.rx_pop(mut frame_scratch)
+            if n == 0 { break }
+            let _ = drv.push_rx_frame(frame_scratch[0..n])
+            drained += 1
+        }
+
+        // 3. Flush any pending staged TX frame (handling ESP_ERR_NO_MEM backpressure gracefully)
+        if drv.has_tx_pending() {
+            if EspWifiIo.tx_frame(drv.tx_pending_slice()) != 0 {
+                drv.tx_clear()
+                tx_total += 1
+            } else if !drv.tx_note_backpressure() {
+                tx_drops += 1
+            }
+        }
+
+        // 4. Drive Interface.poll (RX -> ARP/ICMP/UDP/TCP -> TX)
+        let pr = iface.poll(now_ms, mut drv, mut sockets)
+        rx_total += pr.rx_frames
+        if drv.has_tx_pending() {
+            if EspWifiIo.tx_frame(drv.tx_pending_slice()) != 0 {
+                drv.tx_clear()
+                tx_total += 1
+            } else if !drv.tx_note_backpressure() {
+                tx_drops += 1
+            }
+        }
+
+        // 5. Poll DHCPv4 client when link is up
+        if link_up {
+            let ev = dhcp.poll(now_ms, mut sockets, h_dhcp)
+            match ev {
+                .NoChange => ()
+                .Configured(cfg) => {
+                    iface.apply_dhcp(.Configured(cfg))
+                    if cfg.dns_count > 0 {
+                        dns_server = cfg.dns_servers[0]
+                    }
+                    print_dhcp_configured(cfg)
+                }
+                .Deconfigured => {
+                    iface.apply_dhcp(.Deconfigured)
+                    con_write_str("BLOOD_NET_WIFI_DHCP deconfigured\n")
+                }
+            }
+        }
+
+        // 6. Poll DNS client
+        let _ = dns.poll(now_ms, mut sockets, h_dns)
+        if active_dns is .Some(qh) {
+            match dns.take_result(qh) {
+                .Pending => ()
+                .Resolved(resp) => {
+                    active_dns = .None
+                    if resp.answer_count > 0 {
+                        let ip: blood_net.wire.Ipv4Addr = resp.answers[0].addr
+                        let ttl_s: u32 = resp.answers[0].ttl_s
+                        let dline: [u8; 96] = [0; 96]
+                        let dp: u64 = append_bytes(mut dline, 0, b"BLOOD_NET_WIFI_DNS ip=")
+                        dp = append_ip(mut dline, dp, ip)
+                        dp = append_bytes(mut dline, dp, b" ttl=")
+                        dp = append_u64_dec(mut dline, dp, ttl_s.to_u64())
+                        dp = append_bytes(mut dline, dp, b"\n")
+                        con_write(dline[0..dp])
+                        if dns_for_http && http_job.phase is .ResolvingDns {
+                            dns_for_http = false
+                            http_job.target_ip = ip
+                            start_http_connect(mut sockets, h_tcp_http, mut http_job, now_ms)
+                        }
+                    } else {
+                        con_write_str("BLOOD_NET_WIFI_DNS no A records\n")
+                        if dns_for_http && http_job.phase is .ResolvingDns {
+                            dns_for_http = false
+                            http_job.phase = .Idle
+                        }
+                    }
+                }
+                .Failed(_) => {
+                    active_dns = .None
+                    con_write_str("BLOOD_NET_WIFI_DNS failed\n")
+                    if dns_for_http && http_job.phase is .ResolvingDns {
+                        dns_for_http = false
+                        http_job.phase = .Idle
+                    }
+                }
+            }
+        }
+
+        // 7. Service UDP echo on :7000
+        if (try sockets.udp_recv_from(h_udp_echo, mut udp_scratch)) is .Ok(.Some((remote, n))) {
+            let udp_sent_opt: Option<()> = try sockets.udp_send_to(h_udp_echo, remote, udp_scratch[0..n])
+            let _ = udp_sent_opt is .Some(_)
+        }
+
+        // 8. Service TCP echo server on :7001 (drain all RX before FIN; auto-relisten on Closed)
+        let echo_st: blood_net.socket.TcpState = sockets.tcp_state(h_tcp_echo)
+        if echo_st is .Closed {
+            echo_iss = echo_iss + 65537
+            let listen_opt: Option<()> = try sockets.tcp_listen(h_tcp_echo, 7001, echo_iss)
+            let _ = listen_opt is .Some(_)
+        } else {
+            let echo_drained: bool = false
+            let echo_iters: u64 = 0
+            while echo_iters < 4 {
+                let tcp_rx_opt: Option<u64> = try sockets.tcp_recv(h_tcp_echo, mut tcp_scratch)
+                let .Some(tn) = tcp_rx_opt else { break }
+                if tn == 0 { break }
+                echo_drained = true
+                let tcp_tx_opt: Option<u64> = try sockets.tcp_send(h_tcp_echo, tcp_scratch[0..tn])
+                let _ = tcp_tx_opt is .Some(_)
+                echo_iters += 1
+            }
+            if !echo_drained && echo_st is .CloseWait {
+                let close_opt: Option<()> = try sockets.tcp_close(h_tcp_echo)
+                let _ = close_opt is .Some(_)
+            }
+        }
+
+        // 9. Service active HTTP/1.0 client job
+        service_http_job(now_ms, mut sockets, h_tcp_http, mut http_job)
+
+        // 10. Poll interactive serial console
+        let cmd_len: u64 = EspWifiIo.console_read_line(mut cmd_buf)
+        if cmd_len > 0 {
+            handle_console_command(
+                cmd_buf[0..cmd_len],
+                now_ms,
+                our_mac,
+                link_up,
+                mut iface,
+                mut dhcp,
+                mut dns,
+                mut sockets,
+                h_tcp_echo,
+                h_tcp_http,
+                dns_server,
+                mut active_dns,
+                mut dns_for_http,
+                mut http_job,
+                rx_total,
+                tx_total,
+                tx_drops
+            )
+        }
+
+        // 11. Flush any immediate TX generated by DHCP/DNS/UDP/TCP/HTTP, then yield briefly
+        let pr2 = iface.poll(now_ms, mut drv, mut sockets)
+        rx_total += pr2.rx_frames
+        if drv.has_tx_pending() {
+            if EspWifiIo.tx_frame(drv.tx_pending_slice()) != 0 {
+                drv.tx_clear()
+                tx_total += 1
+            } else if !drv.tx_note_backpressure() {
+                tx_drops += 1
+            }
+        }
+
+        if drained == 0 && pr.rx_frames == 0 && pr2.tx_frames == 0 {
+            EspWifiIo.delay_ms(5)
+        }
+    }
+}
+
+/// Entry point called from ESP-IDF `app_main` after initializing Wi-Fi and USB-Serial-JTAG.
+@export("blood_net_wifi_run")
+pub fn blood_net_wifi_run() {
+    provide { EspWifiIo } {
+        run_wifi_main()
+    }
+}

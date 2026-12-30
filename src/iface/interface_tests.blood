@@ -391,3 +391,47 @@ test "Interface on Medium.Ip (MockDriver.ip) skips Ethernet and ARP framing" {
     let udp2 = blood_net.wire.parse_udp(ip2.src, ip2.dst, out[20..n2])?
     assert udp2.src_port == 6000 && udp2.dst_port == 6001 && udp2.payload_len() == 7
 }
+
+test "Interface ignores ARP requests targeting 0.0.0.0 whether unconfigured or configured" {
+    let our_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x61)
+    let peer_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x62)
+    let peer_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 9)
+    let zero_ip = blood_net.wire.Ipv4Addr.unspecified()
+
+    let arp_frame: [u8; 64] = [0; 64]
+    let e_len = blood_net.wire.emit_ethernet(
+        blood_net.wire.EthernetHeader {
+            dst: blood_net.wire.MacAddr.broadcast(),
+            src: peer_mac,
+            ether_type: .Arp,
+        },
+        mut arp_frame
+    )?
+    let a_len = blood_net.wire.emit_arp(
+        blood_net.wire.ArpPacket {
+            operation: .Request,
+            src_mac: peer_mac,
+            src_ip: peer_ip,
+            dst_mac: blood_net.wire.MacAddr.zero(),
+            dst_ip: zero_ip,
+        },
+        mut arp_frame[e_len..e_len + 28]
+    )?
+    let total: u64 = e_len + a_len
+
+    // Case 1: unconfigured (0.0.0.0/0) interface must NOT reply to ARP for 0.0.0.0
+    let uncfg_cidr = blood_net.wire.Ipv4Cidr.new(zero_ip, 0)?
+    let iface = Interface.new(InterfaceConfig.ethernet(our_mac, uncfg_cidr, .None))
+    let drv = blood_net.driver.MockDriver.ethernet(our_mac, 1500)
+    let sockets = blood_net.socket.SocketSet.new(1)
+    assert drv.inject_rx(arp_frame[0..total])
+    let r1 = iface.poll(100, mut drv, mut sockets)
+    assert r1.rx_frames == 1 && r1.tx_frames == 0
+
+    // Case 2: configured interface must also ignore ARP for 0.0.0.0
+    let cfg_cidr = blood_net.wire.Ipv4Cidr.new(blood_net.wire.Ipv4Addr.new(10, 0, 0, 2), 24)?
+    iface.set_ip_cidr(cfg_cidr)
+    assert drv.inject_rx(arp_frame[0..total])
+    let r2 = iface.poll(200, mut drv, mut sockets)
+    assert r2.rx_frames == 1 && r2.tx_frames == 0
+}
