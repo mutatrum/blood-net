@@ -1,0 +1,262 @@
+/// Hostile fuzzing, adversarial edge-case verification, and parse->emit->parse idempotence
+/// across all 9 `blood_net.wire` codecs under `@budget(max_heap_allocs: 0)`.
+namespace blood_net.wire
+
+@overflow(wrap)
+priv fn fuzz_next(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+/// Feeds an arbitrary hostile buffer into all 9 wire parsers without allocating or trapping.
+@budget(max_heap_allocs: 0)
+priv fn fuzz_all_parsers_zero_alloc(buf: [u8]) -> u64 {
+    let ok_count: u64 = 0
+    let src_ip = Ipv4Addr.new(10, 0, 0, 1)
+    let dst_ip = Ipv4Addr.new(10, 0, 0, 2)
+
+    if (try parse_ethernet(buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_arp(buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_ipv4(buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_icmpv4(buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_udp(src_ip, dst_ip, buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_tcp(src_ip, dst_ip, buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_dhcpv4(buf)) is .Ok(_) { ok_count += 1 }
+    if (try parse_dns_response(buf, 0x1234, b"example.com")) is .Ok(_) { ok_count += 1 }
+
+    // Streaming SLIP decoder over arbitrary bytes
+    let dec = SlipDecoder.new()
+    let slip_out: [u8; 256] = [0; 256]
+    for i in 0u64..buf.len() {
+        match dec.push_byte(buf[i], mut slip_out) {
+            .Frame(_) => ok_count += 1
+            .Pending | .Error(_) => ()
+        }
+    }
+    ok_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_hostile_wire_fuzz_campaign() -> u64 {
+    let rng: u64 = 0x517C_C1B7_2722_0A95
+    let buf: [u8; 320] = [0; 320]
+    let total_ok: u64 = 0
+
+    // 1. 400 pseudo-random buffers across lengths 0..320 (heavy emphasis on small boundary sizes)
+    for trial in 0u64..400 {
+        let n: u64 = if trial < 65 {
+            trial
+        } else {
+            fuzz_next(mut rng) % 321
+        }
+        for i in 0u64..n {
+            buf[i] = (fuzz_next(mut rng) & 0xFF).to_u8()
+        }
+        total_ok += fuzz_all_parsers_zero_alloc(buf[0..n])
+    }
+
+    // 2. Targeted adversarial TCP option traps (opt_len = 0, 1, 255, truncated)
+    let src_ip = Ipv4Addr.new(10, 0, 0, 1)
+    let dst_ip = Ipv4Addr.new(10, 0, 0, 2)
+    let bad_opt_lens: [u8; 5] = [0, 1, 3, 255, 4]
+    for oi in 0u64..5 {
+        for i in 0u64..28 { buf[i] = 0 }
+        buf[12] = 0x70 // data offset = 7 words = 28 bytes (8 bytes of options)
+        buf[13] = TCP_FLAG_SYN
+        buf[20] = 2 // MSS option kind
+        buf[21] = bad_opt_lens[oi]
+        // Compute valid TCP checksum so parser actually enters the option walker!
+        let csum: u16 = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, buf[0..28])
+        std.bytes.store_u16_be_slice(mut buf, 16, csum)
+        let r = try parse_tcp(src_ip, dst_ip, buf[0..28])
+        if oi < 4 {
+            assert r is .Err(_)
+        } else {
+            assert r is .Ok(_)
+        }
+    }
+
+    // 3. Targeted adversarial DNS compression pointer loops and out-of-bounds jumps
+    // Self-loop at offset 12: 0xC0 0x0C
+    for i in 0u64..24 { buf[i] = 0 }
+    buf[0] = 0x12; buf[1] = 0x34 // id
+    buf[2] = 0x81; buf[3] = 0x80 // QR=1 response
+    buf[5] = 1 // QDCOUNT = 1
+    buf[12] = 0xC0; buf[13] = 0x0C // pointer to itself!
+    assert (try parse_dns_response(buf[0..20], 0x1234, b"a.b")) is .Err(_)
+
+    // 2-node pointer cycle: offset 12 -> 14, offset 14 -> 12
+    buf[12] = 0xC0; buf[13] = 0x0E
+    buf[14] = 0xC0; buf[15] = 0x0C
+    assert (try parse_dns_response(buf[0..20], 0x1234, b"a.b")) is .Err(_)
+
+    // Out-of-bounds pointer jump: offset 12 -> 250 (> len 20)
+    buf[12] = 0xC0; buf[13] = 0xFA
+    assert (try parse_dns_response(buf[0..20], 0x1234, b"a.b")) is .Err(_)
+
+    // 4. Targeted adversarial DHCPv4 truncated options (opt_len exceeds remaining packet)
+    for i in 0u64..260 { buf[i] = 0 }
+    buf[0] = DHCP_OP_REPLY
+    buf[1] = DHCP_HTYPE_ETHERNET
+    buf[2] = DHCP_HLEN_ETHERNET
+    std.bytes.store_u32_be_slice(mut buf, 236, DHCP_MAGIC_COOKIE)
+    buf[240] = DHCP_OPT_MESSAGE_TYPE
+    buf[241] = 200 // way past buffer end 244!
+    assert (try parse_dhcpv4(buf[0..244])) is .Err(_)
+
+    total_ok
+}
+
+test "All 9 wire codecs survive 400+ random and adversarial inputs with zero traps and zero allocs" {
+    let before: u64 = std.perf.heap_allocs()
+    let _ = run_hostile_wire_fuzz_campaign()
+    assert std.perf.heap_allocs() == before
+}
+
+test "Randomized parse -> emit -> parse idempotence across Ethernet, ARP, IPv4, ICMP, UDP, TCP, DHCP, SLIP" {
+    let rng: u64 = 0xA1B2_C3D4_E5F6_0718
+    let buf1: [u8; 400] = [0; 400]
+    let buf2: [u8; 400] = [0; 400]
+    let slip_wire: [u8; 804] = [0; 804]
+    let slip_back: [u8; 400] = [0; 400]
+
+    for _ in 0u64..64 {
+        let mac1 = MacAddr.new(
+            (fuzz_next(mut rng) & 0xFE).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8()
+        )
+        let mac2 = MacAddr.new(
+            (fuzz_next(mut rng) & 0xFE).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8()
+        )
+        let ip1 = Ipv4Addr.new(
+            ((fuzz_next(mut rng) % 223) + 1).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            ((fuzz_next(mut rng) % 254) + 1).to_u8()
+        )
+        let ip2 = Ipv4Addr.new(
+            ((fuzz_next(mut rng) % 223) + 1).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            (fuzz_next(mut rng) & 0xFF).to_u8(),
+            ((fuzz_next(mut rng) % 254) + 1).to_u8()
+        )
+
+        // 1. Ethernet II
+        let eth = EthernetHeader { dst: mac1, src: mac2, ether_type: .Ipv4 }
+        let e1: u64 = emit_ethernet(eth, mut buf1)?
+        let eth_p = parse_ethernet(buf1[0..e1])?
+        let e2: u64 = emit_ethernet(eth_p, mut buf2)?
+        assert e1 == e2 && eth_p == eth
+        for i in 0u64..e1 { assert buf1[i] == buf2[i] }
+
+        // 2. ARP
+        let arp = ArpPacket {
+            operation: if (fuzz_next(mut rng) & 1) == 0 { .Request } else { .Reply },
+            src_mac: mac1,
+            src_ip: ip1,
+            dst_mac: mac2,
+            dst_ip: ip2,
+        }
+        let a1: u64 = emit_arp(arp, mut buf1)?
+        let arp_p = parse_arp(buf1[0..a1])?
+        let a2: u64 = emit_arp(arp_p, mut buf2)?
+        assert a1 == a2 && arp_p == arp
+        for i in 0u64..a1 { assert buf1[i] == buf2[i] }
+
+        // 3. IPv4
+        let ident: u16 = (fuzz_next(mut rng) & 0xFFFF).to_u16()
+        let ttl: u8 = ((fuzz_next(mut rng) % 254) + 1).to_u8()
+        let ip_h = Ipv4Header.new(ip1, ip2, .Tcp, 0, ident, ttl)?
+        let i1: u64 = emit_ipv4(ip_h, mut buf1)?
+        let ip_p = parse_ipv4(buf1[0..i1])?
+        let i2: u64 = emit_ipv4(ip_p, mut buf2)?
+        assert i1 == i2 && ip_p.src == ip1 && ip_p.dst == ip2 && ip_p.ident == ident && ip_p.ttl == ttl
+        for i in 0u64..i1 { assert buf1[i] == buf2[i] }
+
+        // 4. ICMPv4 Echo + payload
+        let plen: u64 = fuzz_next(mut rng) % 33
+        let payload: [u8; 32] = [0; 32]
+        for i in 0u64..plen { payload[i] = (fuzz_next(mut rng) & 0xFF).to_u8() }
+        let icmp_msg = Icmpv4Message.EchoRequest {
+            ident: (fuzz_next(mut rng) & 0xFFFF).to_u16(),
+            seq: (fuzz_next(mut rng) & 0xFFFF).to_u16(),
+        }
+        let c1: u64 = emit_icmpv4(icmp_msg, payload[0..plen], mut buf1)?
+        let icmp_p = parse_icmpv4(buf1[0..c1])?
+        let c2: u64 = emit_icmpv4(icmp_p, buf1[ICMPV4_HEADER_LEN..c1], mut buf2)?
+        assert c1 == c2 && icmp_p == icmp_msg
+        for i in 0u64..c1 { assert buf1[i] == buf2[i] }
+
+        // 5. UDP (including odd payload lengths!)
+        let sp: u16 = ((fuzz_next(mut rng) % 60000) + 1).to_u16()
+        let dp: u16 = ((fuzz_next(mut rng) % 60000) + 1).to_u16()
+        let u1: u64 = emit_udp(ip1, ip2, sp, dp, payload[0..plen], mut buf1)?
+        let udp_p = parse_udp(ip1, ip2, buf1[0..u1])?
+        let u2: u64 = emit_udp(ip1, ip2, udp_p.src_port, udp_p.dst_port, buf1[UDP_HEADER_LEN..u1], mut buf2)?
+        assert u1 == u2 && udp_p.src_port == sp && udp_p.dst_port == dp && udp_p.payload_len() == plen
+        for i in 0u64..u1 { assert buf1[i] == buf2[i] }
+
+        // 6. TCP (with and without MSS option, odd and even payload lengths!)
+        let with_mss: bool = (fuzz_next(mut rng) & 1) == 0
+        let tcp_h = TcpHeader {
+            src_port: sp,
+            dst_port: dp,
+            seq: TcpSeq.new((fuzz_next(mut rng) & 0xFFFF_FFFF).to_u32()),
+            ack: TcpSeq.new((fuzz_next(mut rng) & 0xFFFF_FFFF).to_u32()),
+            header_len: (if with_mss { TCP_MIN_HEADER_LEN + TCP_MSS_OPT_LEN } else { TCP_MIN_HEADER_LEN }).to_u8(),
+            flags: if with_mss { TCP_FLAG_SYN } else { TCP_FLAG_ACK | TCP_FLAG_PSH },
+            window: (fuzz_next(mut rng) & 0xFFFF).to_u16(),
+            checksum: 0,
+            mss: if with_mss { .Some(1460) } else { .None },
+        }
+        let t1: u64 = emit_tcp(ip1, ip2, tcp_h, payload[0..plen], mut buf1)?
+        let tcp_p = parse_tcp(ip1, ip2, buf1[0..t1])?
+        let t2: u64 = emit_tcp(ip1, ip2, tcp_p, buf1[tcp_p.header_len_u64()..t1], mut buf2)?
+        assert t1 == t2 && tcp_p.seq == tcp_h.seq && tcp_p.ack == tcp_h.ack && tcp_p.mss == tcp_h.mss
+        for i in 0u64..t1 { assert buf1[i] == buf2[i] }
+
+        // 7. DHCPv4
+        let xid: u32 = ((fuzz_next(mut rng) & 0xFFFF_FFFF) | 1).to_u32()
+        let dhcp = DhcpPacket.empty(DHCP_OP_REPLY, xid, mac1, .Ack)
+        dhcp.your_ip = ip1
+        dhcp.server_id = .Some(ip2)
+        dhcp.subnet_mask = .Some(Ipv4Addr.new(255, 255, 255, 0))
+        dhcp.router = .Some(ip2)
+        dhcp.lease_time_s = .Some(3600)
+        let d1: u64 = emit_dhcpv4(dhcp, mut buf1)?
+        let dhcp_p = parse_dhcpv4(buf1[0..d1])?
+        let d2: u64 = emit_dhcpv4(dhcp_p, mut buf2)?
+        assert d1 == d2 && dhcp_p.xid == xid && dhcp_p.your_ip == ip1 && dhcp_p.server_id == .Some(ip2)
+        for i in 0u64..d1 { assert buf1[i] == buf2[i] }
+
+        // 8. SLIP roundtrip on random bytes containing 0xC0/0xDB
+        let s_raw_len: u64 = (fuzz_next(mut rng) % 63) + 1
+        for i in 0u64..s_raw_len {
+            let b: u8 = (fuzz_next(mut rng) & 0xFF).to_u8()
+            buf1[i] = if (i % 7) == 0 { SLIP_END } else if (i % 11) == 0 { SLIP_ESC } else { b }
+        }
+        let enc_n: u64 = slip_encode(buf1[0..s_raw_len], mut slip_wire)?
+        let dec = SlipDecoder.new()
+        let decoded_len: u64 = 0
+        for i in 0u64..enc_n {
+            if dec.push_byte(slip_wire[i], mut slip_back) is .Frame(fn_len) {
+                decoded_len = fn_len
+            }
+        }
+        assert decoded_len == s_raw_len
+        for i in 0u64..s_raw_len { assert slip_back[i] == buf1[i] }
+    }
+}

@@ -1,0 +1,611 @@
+/// Exhaustive formal verification of `blood_net.socket.TcpSocket` (11-state RFC 793 BFS model,
+/// live SUT refinement, backward liveness/deadlock check, stateless RST table, and u32 wraparound).
+namespace blood_net.socket
+
+priv const VERIFY_TCP_RX_CAP: u64 = 64
+priv const VERIFY_TCP_TX_CAP: u64 = 64
+priv const VERIFY_TCP_MTU: u64 = 1500
+priv const VERIFY_TCP_LOCAL_PORT: u16 = 8080
+priv const VERIFY_TCP_PEER_PORT: u16 = 40000
+priv const VERIFY_TCP_ISS: u32 = 1000
+priv const VERIFY_TCP_PEER_ISS: u32 = 5000
+priv const VERIFY_TCP_TW_MS: u64 = 100
+
+priv fn verify_tcp_peer() -> blood_net.wire.IpEndpoint {
+    blood_net.wire.IpEndpoint.new(blood_net.wire.Ipv4Addr.new(10, 0, 0, 1), VERIFY_TCP_PEER_PORT)
+}
+
+priv fn tcp_state_bit(st: TcpState) -> u32 {
+    match st {
+        .Closed => 1u32 << 0
+        .Listen => 1u32 << 1
+        .SynSent => 1u32 << 2
+        .SynReceived => 1u32 << 3
+        .Established => 1u32 << 4
+        .FinWait1 => 1u32 << 5
+        .FinWait2 => 1u32 << 6
+        .CloseWait => 1u32 << 7
+        .Closing => 1u32 << 8
+        .LastAck => 1u32 << 9
+        .TimeWait => 1u32 << 10
+    }
+}
+
+priv fn tcp_state_code(st: TcpState) -> u8 {
+    match st {
+        .Closed => 0
+        .Listen => 1
+        .SynSent => 2
+        .SynReceived => 3
+        .Established => 4
+        .FinWait1 => 5
+        .FinWait2 => 6
+        .CloseWait => 7
+        .Closing => 8
+        .LastAck => 9
+        .TimeWait => 10
+    }
+}
+
+/// Compact abstract state for exhaustive BFS exploration of all 11 RFC 793 states.
+@derive(Copy, Eq, Hash)
+priv struct TcpModelState {
+    st_code: u8
+    syn_sent_wire: bool
+    fin_sent_wire: bool
+    tx_queued: bool
+    rx_queued: bool
+}
+
+priv fn tcp_model_state_of(
+    st: TcpState,
+    syn_sent_wire: bool,
+    fin_sent_wire: bool,
+    tx_queued: bool,
+    rx_queued: bool
+) -> TcpModelState {
+    TcpModelState {
+        st_code: tcp_state_code(st),
+        syn_sent_wire,
+        fin_sent_wire,
+        tx_queued,
+        rx_queued,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum TcpModelAct {
+    Listen
+    Connect
+    PeerSyn
+    PeerSynAck
+    PeerAck
+    PeerData
+    PeerOooData
+    PeerFin
+    PeerRst
+    AppSend
+    AppRecv
+    AppClose
+    AppAbort
+    EmitTx
+    TimerTimeWait
+}
+
+priv fn all_tcp_model_acts() -> [TcpModelAct; 15] {
+    [
+        .Listen,
+        .Connect,
+        .PeerSyn,
+        .PeerSynAck,
+        .PeerAck,
+        .PeerData,
+        .PeerOooData,
+        .PeerFin,
+        .PeerRst,
+        .AppSend,
+        .AppRecv,
+        .AppClose,
+        .AppAbort,
+        .EmitTx,
+        .TimerTimeWait,
+    ]
+}
+
+priv struct TcpSutRunner {
+    sock: TcpSocket
+    now_ms: u64
+    peer_seq: blood_net.wire.TcpSeq
+    peer_ack: blood_net.wire.TcpSeq
+    syn_sent_wire: bool
+    fin_sent_wire: bool
+    tx_bytes_buffered: u64
+    rx_bytes_buffered: u64
+}
+
+priv fn TcpSutRunner.new() -> TcpSutRunner {
+    let sock = TcpSocket.new(VERIFY_TCP_RX_CAP, VERIFY_TCP_TX_CAP)
+    sock.set_time_wait_ms(VERIFY_TCP_TW_MS)
+    TcpSutRunner {
+        sock,
+        now_ms: 1000,
+        peer_seq: blood_net.wire.TcpSeq.new(VERIFY_TCP_PEER_ISS),
+        peer_ack: blood_net.wire.TcpSeq.new(VERIFY_TCP_ISS),
+        syn_sent_wire: false,
+        fin_sent_wire: false,
+        tx_bytes_buffered: 0,
+        rx_bytes_buffered: 0,
+    }
+}
+
+priv fn make_peer_hdr(seq: blood_net.wire.TcpSeq, ack: blood_net.wire.TcpSeq, flags: u8) -> blood_net.wire.TcpHeader {
+    blood_net.wire.TcpHeader {
+        src_port: VERIFY_TCP_PEER_PORT,
+        dst_port: VERIFY_TCP_LOCAL_PORT,
+        seq,
+        ack,
+        header_len: blood_net.wire.TCP_MIN_HEADER_LEN.to_u8(),
+        flags,
+        window: 4096,
+        checksum: 0,
+        mss: if (flags & blood_net.wire.TCP_FLAG_SYN) != 0 { .Some(1460) } else { .None },
+    }
+}
+
+/// Applies one model action to `r` (real `TcpSocket` SUT), returning `Some(next_abstract_state)`
+/// if the action is enabled and passes all RFC 793 safety invariants, or `None` if not enabled.
+priv fn apply_tcp_action(mut r: TcpSutRunner, act: TcpModelAct, inject_bug: bool) -> Option<TcpModelState> {
+    let st: TcpState = r.sock.state()
+    let peer = verify_tcp_peer()
+    r.now_ms += 10
+
+    match act {
+        .Listen => {
+            if !(st is .Closed) { return .None }
+            let ok: Option<()> = try r.sock.listen(VERIFY_TCP_LOCAL_PORT, VERIFY_TCP_ISS)
+            assert ok is .Some(_)
+            r.peer_seq = blood_net.wire.TcpSeq.new(VERIFY_TCP_PEER_ISS)
+            r.peer_ack = blood_net.wire.TcpSeq.new(VERIFY_TCP_ISS)
+            r.syn_sent_wire = false
+            r.fin_sent_wire = false
+            r.tx_bytes_buffered = 0
+            r.rx_bytes_buffered = 0
+        }
+        .Connect => {
+            if !(st is .Closed) { return .None }
+            let ok: Option<()> = try r.sock.connect(VERIFY_TCP_LOCAL_PORT, peer, VERIFY_TCP_ISS)
+            assert ok is .Some(_)
+            r.peer_seq = blood_net.wire.TcpSeq.new(VERIFY_TCP_PEER_ISS)
+            r.peer_ack = blood_net.wire.TcpSeq.new(VERIFY_TCP_ISS)
+            r.syn_sent_wire = false
+            r.fin_sent_wire = false
+            r.tx_bytes_buffered = 0
+            r.rx_bytes_buffered = 0
+        }
+        .EmitTx => {
+            let .Some(plan) = r.sock.poll_tx(VERIFY_TCP_MTU) else { return .None }
+            // Safety invariant 1: advertised window matches exact RX free space
+            if !plan.is_rst {
+                let expect_wnd: u16 = (VERIFY_TCP_RX_CAP - r.rx_bytes_buffered).to_u16()
+                assert plan.header.window == expect_wnd
+            }
+            // Safety invariant 2: FIN never precedes unsent TX payload bytes
+            if plan.is_fin {
+                assert plan.tx_offset + plan.payload_len == r.tx_bytes_buffered
+                if inject_bug {
+                    // Deliberate mutation for break-gate test
+                    return .None
+                }
+            }
+            r.sock.commit_tx(plan, r.now_ms)
+            if plan.is_syn {
+                r.syn_sent_wire = true
+                r.peer_ack = plan.header.seq.add(1)
+            } else if plan.is_fin {
+                r.fin_sent_wire = true
+                r.peer_ack = plan.header.seq.add(plan.payload_len.to_u32() + 1)
+            } else if plan.payload_len > 0 {
+                r.peer_ack = plan.header.seq.add(plan.payload_len.to_u32())
+            }
+        }
+        .PeerSyn => {
+            if !(st is .Listen) { return .None }
+            let hdr = make_peer_hdr(r.peer_seq, blood_net.wire.TcpSeq.new(0), blood_net.wire.TCP_FLAG_SYN)
+            let act_res = r.sock.process_rx(peer, hdr, b"", VERIFY_TCP_MTU, r.now_ms)
+            assert act_res is .Changed
+            r.peer_seq = r.peer_seq.add(1)
+            assert r.sock.state() is .SynReceived
+        }
+        .PeerSynAck => {
+            if !(st is .SynSent) || !r.syn_sent_wire { return .None }
+            let hdr = make_peer_hdr(
+                r.peer_seq,
+                r.peer_ack,
+                blood_net.wire.TCP_FLAG_SYN | blood_net.wire.TCP_FLAG_ACK
+            )
+            let act_res = r.sock.process_rx(peer, hdr, b"", VERIFY_TCP_MTU, r.now_ms)
+            assert act_res is .Changed
+            r.peer_seq = r.peer_seq.add(1)
+            assert r.sock.state() is .Established
+        }
+        .PeerAck => {
+            let can_ack: bool = (st is .SynReceived && r.syn_sent_wire)
+                || (st is .Established && r.tx_bytes_buffered > 0)
+                || (st is .FinWait1 && r.fin_sent_wire)
+                || (st is .Closing && r.fin_sent_wire)
+                || (st is .LastAck && r.fin_sent_wire)
+            if !can_ack { return .None }
+            let hdr = make_peer_hdr(r.peer_seq, r.peer_ack, blood_net.wire.TCP_FLAG_ACK)
+            let _ = r.sock.process_rx(peer, hdr, b"", VERIFY_TCP_MTU, r.now_ms)
+            if st is .SynReceived {
+                assert r.sock.state() is .Established
+            } else if st is .FinWait1 {
+                assert r.sock.state() is .FinWait2
+                r.tx_bytes_buffered = 0
+            } else if st is .Closing {
+                assert r.sock.state() is .TimeWait
+                r.tx_bytes_buffered = 0
+            } else if st is .LastAck {
+                assert r.sock.state() is .Closed
+                r.tx_bytes_buffered = 0
+                r.rx_bytes_buffered = 0
+                r.syn_sent_wire = false
+                r.fin_sent_wire = false
+            } else if st is .Established {
+                r.tx_bytes_buffered = 0
+            }
+        }
+        .PeerData => {
+            if !(st is .Established | .FinWait1 | .FinWait2) || r.rx_bytes_buffered > 0 {
+                return .None
+            }
+            let hdr = make_peer_hdr(r.peer_seq, r.peer_ack, blood_net.wire.TCP_FLAG_ACK | blood_net.wire.TCP_FLAG_PSH)
+            let act_res = r.sock.process_rx(peer, hdr, b"abcd", VERIFY_TCP_MTU, r.now_ms)
+            assert act_res is .Changed
+            r.peer_seq = r.peer_seq.add(4)
+            r.rx_bytes_buffered += 4
+            assert r.sock.can_recv()
+        }
+        .PeerOooData => {
+            if !(st is .Established) { return .None }
+            // Send 4 bytes ahead of expected rcv_nxt: must NOT corrupt rx buffer or advance rcv_nxt
+            let before_can_recv: bool = r.sock.can_recv()
+            let hdr = make_peer_hdr(r.peer_seq.add(10), r.peer_ack, blood_net.wire.TCP_FLAG_ACK)
+            let act_res = r.sock.process_rx(peer, hdr, b"zzzz", VERIFY_TCP_MTU, r.now_ms)
+            assert !(act_res is .SendRst(_))
+            assert r.sock.can_recv() == before_can_recv
+            assert r.sock.state() is .Established
+        }
+        .PeerFin => {
+            if !(st is .Established | .FinWait1 | .FinWait2) { return .None }
+            let hdr = make_peer_hdr(r.peer_seq, r.peer_ack, blood_net.wire.TCP_FLAG_FIN | blood_net.wire.TCP_FLAG_ACK)
+            let act_res = r.sock.process_rx(peer, hdr, b"", VERIFY_TCP_MTU, r.now_ms)
+            assert act_res is .Changed
+            r.peer_seq = r.peer_seq.add(1)
+            if st is .Established {
+                assert r.sock.state() is .CloseWait
+            } else if st is .FinWait1 {
+                // If peer also ACKed our sent FIN in the same segment, RFC 793 transitions directly to TimeWait;
+                // otherwise simultaneous close enters Closing.
+                if r.fin_sent_wire {
+                    assert r.sock.state() is .TimeWait
+                } else {
+                    assert r.sock.state() is .Closing
+                }
+            } else if st is .FinWait2 {
+                assert r.sock.state() is .TimeWait
+            }
+        }
+        .PeerRst => {
+            if st is .Closed | .Listen { return .None }
+            let hdr = make_peer_hdr(r.peer_seq, r.peer_ack, blood_net.wire.TCP_FLAG_RST | blood_net.wire.TCP_FLAG_ACK)
+            let act_res = r.sock.process_rx(peer, hdr, b"", VERIFY_TCP_MTU, r.now_ms)
+            // Safety invariant 3: never emit RST in response to RST
+            assert !(act_res is .SendRst(_))
+            if st is .SynReceived | .Established | .FinWait1 | .FinWait2 | .CloseWait | .Closing | .LastAck | .TimeWait {
+                assert r.sock.state() is .Closed
+                r.tx_bytes_buffered = 0
+                r.rx_bytes_buffered = 0
+                r.syn_sent_wire = false
+                r.fin_sent_wire = false
+            } else if st is .SynSent && r.syn_sent_wire {
+                assert r.sock.state() is .Closed
+                r.tx_bytes_buffered = 0
+                r.rx_bytes_buffered = 0
+                r.syn_sent_wire = false
+                r.fin_sent_wire = false
+            } else {
+                return .None
+            }
+        }
+        .AppSend => {
+            if !(st is .Established | .CloseWait) || r.tx_bytes_buffered > 0 { return .None }
+            let sent_opt: Option<u64> = try r.sock.send(b"hi!")
+            assert sent_opt == .Some(3)
+            r.tx_bytes_buffered += 3
+        }
+        .AppRecv => {
+            if r.rx_bytes_buffered == 0 { return .None }
+            let dst: [u8; 16] = [0; 16]
+            let n_opt: Option<u64> = try r.sock.recv(mut dst)
+            assert n_opt == .Some(4)
+            assert dst[0] == 'a' && dst[3] == 'd'
+            r.rx_bytes_buffered = 0
+            assert !r.sock.can_recv()
+        }
+        .AppClose => {
+            if !(st is .Listen | .SynSent | .SynReceived | .Established | .CloseWait) {
+                return .None
+            }
+            r.sock.close()
+            if st is .Listen | .SynSent {
+                assert r.sock.state() is .Closed
+                r.tx_bytes_buffered = 0
+                r.rx_bytes_buffered = 0
+                r.syn_sent_wire = false
+                r.fin_sent_wire = false
+            } else if st is .SynReceived | .Established {
+                assert r.sock.state() is .FinWait1
+            } else if st is .CloseWait {
+                assert r.sock.state() is .LastAck
+            }
+        }
+        .AppAbort => {
+            if st is .Closed { return .None }
+            r.sock.abort()
+            assert r.sock.state() is .Closed
+            r.tx_bytes_buffered = 0
+            r.rx_bytes_buffered = 0
+            r.syn_sent_wire = false
+            r.fin_sent_wire = false
+        }
+        .TimerTimeWait => {
+            if !(st is .TimeWait) { return .None }
+            let changed: bool = r.sock.poll_timers(r.now_ms + VERIFY_TCP_TW_MS + 1)
+            assert changed
+            assert r.sock.state() is .Closed
+            r.tx_bytes_buffered = 0
+            r.rx_bytes_buffered = 0
+            r.syn_sent_wire = false
+            r.fin_sent_wire = false
+        }
+    }
+
+    let final_st: TcpState = r.sock.state()
+    // Safety invariant 4: can_recv agrees with tracked rx buffer
+    assert r.sock.can_recv() == (r.rx_bytes_buffered > 0)
+    .Some(tcp_model_state_of(
+        final_st,
+        r.syn_sent_wire,
+        r.fin_sent_wire,
+        r.tx_bytes_buffered > 0,
+        r.rx_bytes_buffered > 0
+    ))
+}
+
+priv fn replay_tcp_trace(trace: [TcpModelAct], inject_bug: bool) -> TcpSutRunner {
+    let r = TcpSutRunner.new()
+    for i in 0u64..trace.len() {
+        let res = apply_tcp_action(mut r, trace[i], inject_bug)
+        assert res is .Some(_)
+    }
+    r
+}
+
+@derive(Copy)
+priv struct TcpBfsResult {
+    states_explored: u64
+    edges_explored: u64
+    state_mask: u32
+    all_can_reach_closed: bool
+}
+
+priv fn run_tcp_exhaustive_bfs(inject_bug: bool) -> TcpBfsResult {
+    let init = tcp_model_state_of(.Closed, false, false, false, false)
+    let states: Vec<TcpModelState> = [init]
+    let parent_idx: Vec<u64> = [0]
+    let parent_act: Vec<TcpModelAct> = [.Listen]
+    let visited: Map<TcpModelState, u64> = Map.new()
+    visited.insert(init, 0)
+
+    // Reverse graph edges (dst -> list of src indices) for backward liveness proof
+    let rev_src: Vec<u64> = []
+    let rev_dst: Vec<u64> = []
+
+    let acts: [TcpModelAct; 15] = all_tcp_model_acts()
+    let q_head: u64 = 0
+    let edges: u64 = 0
+    let state_mask: u32 = tcp_state_bit(.Closed)
+
+    while q_head < states.len() {
+        // Reconstruct minimal BFS trace from root (0) to q_head
+        let rev_trace: Vec<TcpModelAct> = []
+        let cur: u64 = q_head
+        while cur > 0 {
+            rev_trace.push(parent_act[cur])
+            cur = parent_idx[cur]
+        }
+        let trace: Vec<TcpModelAct> = Vec.with_capacity(rev_trace.len())
+        let ri: u64 = rev_trace.len()
+        while ri > 0 {
+            ri -= 1
+            trace.push(rev_trace[ri])
+        }
+
+        for ai in 0u64..15 {
+            let act: TcpModelAct = acts[ai]
+            let r = replay_tcp_trace(trace.view_of(), inject_bug)
+            let .Some(next_s) = apply_tcp_action(mut r, act, inject_bug) else { continue }
+            edges += 1
+            let dst_id: u64 = match try visited.get(next_s) {
+                .Ok(id) => id
+                .Err(_) => {
+                    let id: u64 = states.len()
+                    states.push(next_s)
+                    parent_idx.push(q_head)
+                    parent_act.push(act)
+                    visited.insert(next_s, id)
+                    state_mask |= (1u32 << next_s.st_code.to_u32())
+                    id
+                }
+            }
+            rev_src.push(q_head)
+            rev_dst.push(dst_id)
+        }
+        q_head += 1
+    }
+
+    // Backward reachability from Closed states: every reachable state must be able to return to Closed
+    let n_states: u64 = states.len()
+    let can_close: Vec<bool> = Vec.with_capacity(n_states)
+    for i in 0u64..n_states {
+        can_close.push(states[i].st_code == 0)
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        for e in 0u64..rev_src.len() {
+            let s_id: u64 = rev_src[e]
+            let d_id: u64 = rev_dst[e]
+            if can_close[d_id] && !can_close[s_id] {
+                can_close[s_id] = true
+                changed = true
+            }
+        }
+    }
+    let all_close: bool = true
+    for i in 0u64..n_states {
+        if !can_close[i] {
+            all_close = false
+        }
+    }
+
+    TcpBfsResult {
+        states_explored: n_states,
+        edges_explored: edges,
+        state_mask,
+        all_can_reach_closed: all_close,
+    }
+}
+
+test "TCP exhaustive BFS proves all 11 RFC 793 states, live TcpSocket conformance, and liveness" {
+    let res = run_tcp_exhaustive_bfs(false)
+    // All 11 RFC 793 states (bits 0..10) must be covered
+    assert res.state_mask == 0x7FFu32
+    assert res.states_explored >= 25
+    assert res.edges_explored >= 80
+    assert res.all_can_reach_closed
+}
+
+test "TCP mutation gate catches broken FIN emission (non-vacuous BFS verification)" {
+    let broken = run_tcp_exhaustive_bfs(true)
+    // Blocking FIN emission prevents reaching FinWait2, Closing, LastAck, and TimeWait
+    assert broken.state_mask != 0x7FFu32
+}
+
+test "TCP stateless RST exhaustive verification across all 64 flag combinations" {
+    let base_seq = blood_net.wire.TcpSeq.new(0xFFFF_FFFE)
+    let base_ack = blood_net.wire.TcpSeq.new(0x1234_5678)
+    let payloads: [u64; 3] = [0, 1, 120]
+
+    for flags_u64 in 0u64..64 {
+        let flags: u8 = flags_u64.to_u8()
+        for pi in 0u64..3 {
+            let plen: u64 = payloads[pi]
+            let hdr = blood_net.wire.TcpHeader {
+                src_port: 44444,
+                dst_port: 80,
+                seq: base_seq,
+                ack: base_ack,
+                header_len: blood_net.wire.TCP_MIN_HEADER_LEN.to_u8(),
+                flags,
+                window: 1024,
+                checksum: 0,
+                mss: .None,
+            }
+            let rst_opt = build_stateless_tcp_rst(hdr, plen)
+            if (flags & blood_net.wire.TCP_FLAG_RST) != 0 {
+                // RFC 793: never respond to RST with RST
+                assert rst_opt is .None
+            } else if (flags & blood_net.wire.TCP_FLAG_ACK) != 0 {
+                let .Some(rst) = rst_opt else { assert false; return }
+                assert rst.flags == blood_net.wire.TCP_FLAG_RST
+                assert rst.seq == base_ack
+                assert rst.ack.raw == 0
+                assert rst.src_port == 80 && rst.dst_port == 44444
+            } else {
+                let .Some(rst) = rst_opt else { assert false; return }
+                let seg_len: u32 = blood_net.wire.tcp_segment_seq_len(hdr, plen)
+                assert rst.flags == (blood_net.wire.TCP_FLAG_RST | blood_net.wire.TCP_FLAG_ACK)
+                assert rst.seq.raw == 0
+                assert rst.ack == base_seq.add(seg_len)
+                assert rst.src_port == 80 && rst.dst_port == 44444
+            }
+        }
+    }
+}
+
+test "TCP u32 sequence-space wraparound conformance across 0xFFFF_FFFC -> 0x0000_0040" {
+    let sock = TcpSocket.new(128, 128)
+    sock.set_time_wait_ms(50)
+    let peer = verify_tcp_peer()
+    let our_iss: u32 = 0xFFFF_FFFC
+    let peer_iss: u32 = 0xFFFF_FFFE
+
+    sock.connect(VERIFY_TCP_LOCAL_PORT, peer, our_iss)?
+    let .Some(syn_plan) = sock.poll_tx(VERIFY_TCP_MTU) else { assert false; return }
+    assert syn_plan.is_syn && syn_plan.header.seq.raw == 0xFFFF_FFFC
+    sock.commit_tx(syn_plan, 100)
+
+    // Peer SYN|ACK wraps our ACK to 0xFFFF_FFFD and sets peer seq to 0xFFFF_FFFF after SYN
+    let syn_ack = make_peer_hdr(
+        blood_net.wire.TcpSeq.new(peer_iss),
+        blood_net.wire.TcpSeq.new(our_iss).add(1),
+        blood_net.wire.TCP_FLAG_SYN | blood_net.wire.TCP_FLAG_ACK
+    )
+    assert sock.process_rx(peer, syn_ack, b"", VERIFY_TCP_MTU, 110) is .Changed
+    assert sock.state() is .Established
+
+    // Send 16 bytes across u32 wraparound: 0xFFFF_FFFD + 16 = 0x0000_000D
+    assert sock.send(b"0123456789ABCDEF")? == 16
+    let .Some(data_plan) = sock.poll_tx(VERIFY_TCP_MTU) else { assert false; return }
+    assert data_plan.payload_len == 16 && data_plan.header.seq.raw == 0xFFFF_FFFD
+    sock.commit_tx(data_plan, 120)
+
+    // Partial ACK of 6 bytes (wraps to 0x0000_0003) + peer sends 10 bytes wrapping 0xFFFF_FFFF -> 0x0000_0009
+    let p1 = make_peer_hdr(
+        blood_net.wire.TcpSeq.new(peer_iss).add(1),
+        blood_net.wire.TcpSeq.new(0x0000_0003),
+        blood_net.wire.TCP_FLAG_ACK | blood_net.wire.TCP_FLAG_PSH
+    )
+    assert sock.process_rx(peer, p1, b"wrap-hello", VERIFY_TCP_MTU, 130) is .Changed
+    let rx_buf: [u8; 16] = [0; 16]
+    assert sock.recv(mut rx_buf)? == 10
+    assert rx_buf[0] == 'w' && rx_buf[9] == 'o'
+
+    // Out-of-order segment across wraparound (ahead by 20) must be dropped without advancing rcv_nxt
+    let ooo = make_peer_hdr(
+        blood_net.wire.TcpSeq.new(0x0000_0009).add(20),
+        blood_net.wire.TcpSeq.new(0x0000_0003),
+        blood_net.wire.TCP_FLAG_ACK
+    )
+    let _ = sock.process_rx(peer, ooo, b"drop", VERIFY_TCP_MTU, 140)
+    assert !sock.can_recv()
+
+    // Final ACK of all 16 sent bytes (0x0000_000D) + graceful FIN teardown across wraparound
+    sock.close()
+    assert sock.state() is .FinWait1
+    let .Some(fin_plan) = sock.poll_tx(VERIFY_TCP_MTU) else { assert false; return }
+    assert fin_plan.is_fin && fin_plan.header.seq.raw == 0x0000_000D
+    sock.commit_tx(fin_plan, 150)
+
+    let fin_ack = make_peer_hdr(
+        blood_net.wire.TcpSeq.new(0x0000_0009),
+        blood_net.wire.TcpSeq.new(0x0000_000E),
+        blood_net.wire.TCP_FLAG_FIN | blood_net.wire.TCP_FLAG_ACK
+    )
+    assert sock.process_rx(peer, fin_ack, b"", VERIFY_TCP_MTU, 160) is .Changed
+    assert sock.state() is .TimeWait
+    assert sock.poll_timers(220)
+    assert sock.state() is .Closed
+}

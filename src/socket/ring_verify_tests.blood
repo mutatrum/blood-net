@@ -1,0 +1,230 @@
+/// Differential oracle verification of `ByteRing` and `PacketRing` across wraparound boundaries.
+namespace blood_net.socket
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x: u64 = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+priv fn verify_byte_ring_capacity(cap: u64, seed: u64, ops: u64) {
+    let ring = ByteRing.new(cap)
+    let oracle: Vec<u8> = []
+    let rng: u64 = seed
+    let src_buf: [u8; 32] = [0; 32]
+    let dst_buf: [u8; 32] = [0; 32]
+
+    for _ in 0u64..ops {
+        // Invariants checked before every step
+        assert ring.capacity() == cap
+        assert ring.len() == oracle.len()
+        assert ring.free_space() == cap - oracle.len()
+        assert ring.is_empty() == (oracle.len() == 0)
+        assert ring.is_full() == (oracle.len() == cap)
+
+        let op: u64 = xorshift64(mut rng) % 10
+        if op < 4 {
+            // Enqueue 0..(cap + 4) random bytes
+            let max_try: u64 = if cap + 4 < 32 { cap + 4 } else { 32 }
+            let want: u64 = xorshift64(mut rng) % (max_try + 1)
+            for i in 0u64..want {
+                src_buf[i] = (xorshift64(mut rng) & 0xFF).to_u8()
+            }
+            let accepted: u64 = ring.enqueue(src_buf[0..want])
+            let oracle_avail: u64 = cap - oracle.len()
+            let expect: u64 = if want < oracle_avail { want } else { oracle_avail }
+            assert accepted == expect
+            for i in 0u64..expect {
+                oracle.push(src_buf[i])
+            }
+        } else if op < 6 {
+            // Peek at random offset (including past end)
+            let off: u64 = xorshift64(mut rng) % (cap + 3)
+            let want: u64 = xorshift64(mut rng) % 33
+            let got: u64 = ring.peek_at(off, mut dst_buf[0..want])
+            let expect: u64 = if off >= oracle.len() {
+                0
+            } else {
+                let rem: u64 = oracle.len() - off
+                if want < rem { want } else { rem }
+            }
+            assert got == expect
+            for i in 0u64..got {
+                assert dst_buf[i] == oracle[off + i]
+            }
+        } else if op < 8 {
+            // Dequeue 0..(cap + 3) bytes
+            let max_try: u64 = if cap + 3 < 32 { cap + 3 } else { 32 }
+            let want: u64 = xorshift64(mut rng) % (max_try + 1)
+            let got: u64 = ring.dequeue(mut dst_buf[0..want])
+            let expect: u64 = if want < oracle.len() { want } else { oracle.len() }
+            assert got == expect
+            for i in 0u64..got {
+                assert dst_buf[i] == oracle[i]
+            }
+            let next_oracle: Vec<u8> = []
+            for i in expect..oracle.len() {
+                next_oracle.push(oracle[i])
+            }
+            oracle = move next_oracle
+        } else if op == 8 {
+            // Discard 0..(cap + 2) bytes
+            let want: u64 = xorshift64(mut rng) % (cap + 3)
+            let dropped: u64 = ring.discard(want)
+            let expect: u64 = if want < oracle.len() { want } else { oracle.len() }
+            assert dropped == expect
+            let next_oracle: Vec<u8> = []
+            for i in expect..oracle.len() {
+                next_oracle.push(oracle[i])
+            }
+            oracle = move next_oracle
+        } else {
+            // Clear (rarely: 1 in 10)
+            if (xorshift64(mut rng) % 4) == 0 {
+                ring.clear()
+                oracle = []
+            }
+        }
+    }
+
+    // Final full drain must match remaining oracle bytes identically
+    while oracle.len() > 0 {
+        let chunk: u64 = if oracle.len() < 32 { oracle.len() } else { 32 }
+        let got: u64 = ring.dequeue(mut dst_buf[0..chunk])
+        assert got == chunk
+        for i in 0u64..got {
+            assert dst_buf[i] == oracle[i]
+        }
+        let next_oracle: Vec<u8> = []
+        for i in got..oracle.len() {
+            next_oracle.push(oracle[i])
+        }
+        oracle = move next_oracle
+    }
+    assert ring.is_empty()
+}
+
+test "ByteRing differential verification matches linear oracle across 2400 wraparound ops" {
+    let caps: [u64; 6] = [1, 2, 3, 7, 16, 64]
+    for i in 0u64..6 {
+        verify_byte_ring_capacity(caps[i], 0x9E37_79B9_7F4A_7C15 ^ (i + 1) * 0x10001, 400)
+    }
+}
+
+priv struct OraclePacket {
+    remote: blood_net.wire.IpEndpoint
+    data: Vec<u8>
+}
+
+priv fn verify_packet_ring_config(byte_cap: u64, pkt_cap: u64, seed: u64, ops: u64) {
+    let ring = PacketRing.new(byte_cap, pkt_cap)
+    let oracle: Vec<OraclePacket> = []
+    let oracle_bytes: u64 = 0
+    let rng: u64 = seed
+    let src_buf: [u8; 64] = [0; 64]
+    let dst_buf: [u8; 64] = [0; 64]
+
+    for _ in 0u64..ops {
+        assert ring.byte_capacity() == byte_cap
+        assert ring.packet_capacity() == pkt_cap
+        assert ring.packet_count() == oracle.len()
+        assert ring.bytes_used() == oracle_bytes
+        assert ring.is_empty() == (oracle.len() == 0)
+
+        let op: u64 = xorshift64(mut rng) % 10
+        if op < 5 {
+            // Push random packet (including 0-byte and oversized attempts)
+            let max_try: u64 = if byte_cap + 4 < 64 { byte_cap + 4 } else { 64 }
+            let plen: u64 = xorshift64(mut rng) % (max_try + 1)
+            for i in 0u64..plen {
+                src_buf[i] = (xorshift64(mut rng) & 0xFF).to_u8()
+            }
+            let r_oct: u8 = (xorshift64(mut rng) & 0xFF).to_u8()
+            let r_port: u16 = ((xorshift64(mut rng) % 60000) + 1).to_u16()
+            let ep = blood_net.wire.IpEndpoint.new(blood_net.wire.Ipv4Addr.new(10, 0, 0, r_oct), r_port)
+
+            let expect_ok: bool = oracle.len() < pkt_cap && plen <= byte_cap - oracle_bytes
+            assert ring.can_push(plen) == expect_ok
+            let ok: bool = ring.push(ep, src_buf[0..plen])
+            assert ok == expect_ok
+            if expect_ok {
+                let copy_v: Vec<u8> = Vec.with_capacity(plen)
+                for i in 0u64..plen { copy_v.push(src_buf[i]) }
+                oracle.push(OraclePacket { remote: ep, data: move copy_v })
+                oracle_bytes += plen
+            }
+        } else if op < 7 {
+            // Peek metadata + peek_into (including BufferTooSmall check when non-empty)
+            if oracle.len() == 0 {
+                assert ring.peek_meta() is .None
+                let p = try ring.peek_into(mut dst_buf)
+                assert p is .Ok(.None)
+            } else {
+                let .Some(m) = ring.peek_meta() else { assert false; return }
+                let expect_len: u64 = oracle[0].data.len()
+                assert m.remote == oracle[0].remote && m.len == expect_len
+                if expect_len > 0 {
+                    let small = try ring.peek_into(mut dst_buf[0..expect_len - 1])
+                    assert small is .Err(.BufferTooSmall)
+                }
+                let p = try ring.peek_into(mut dst_buf[0..expect_len])
+                let .Ok(.Some((ep, n))) = p else { assert false; return }
+                assert ep == oracle[0].remote && n == expect_len
+                for i in 0u64..n {
+                    assert dst_buf[i] == oracle[0].data[i]
+                }
+            }
+        } else if op < 9 {
+            // Pop oldest packet
+            if oracle.len() == 0 {
+                let p = try ring.pop_into(mut dst_buf)
+                assert p is .Ok(.None)
+            } else {
+                let expect_len: u64 = oracle[0].data.len()
+                let expect_ep: blood_net.wire.IpEndpoint = oracle[0].remote
+                let p = try ring.pop_into(mut dst_buf)
+                let .Ok(.Some((ep, n))) = p else { assert false; return }
+                assert ep == expect_ep && n == expect_len
+                for i in 0u64..n {
+                    assert dst_buf[i] == oracle[0].data[i]
+                }
+                oracle_bytes -= expect_len
+                let next_oracle: Vec<OraclePacket> = []
+                for i in 1u64..oracle.len() {
+                    let v: Vec<u8> = Vec.with_capacity(oracle[i].data.len())
+                    for j in 0u64..oracle[i].data.len() { v.push(oracle[i].data[j]) }
+                    next_oracle.push(OraclePacket { remote: oracle[i].remote, data: move v })
+                }
+                oracle = move next_oracle
+            }
+        } else {
+            // Drop front or clear
+            if oracle.len() > 0 && (xorshift64(mut rng) % 3) != 0 {
+                let expect_len: u64 = oracle[0].data.len()
+                assert ring.drop_front()
+                oracle_bytes -= expect_len
+                let next_oracle: Vec<OraclePacket> = []
+                for i in 1u64..oracle.len() {
+                    let v: Vec<u8> = Vec.with_capacity(oracle[i].data.len())
+                    for j in 0u64..oracle[i].data.len() { v.push(oracle[i].data[j]) }
+                    next_oracle.push(OraclePacket { remote: oracle[i].remote, data: move v })
+                }
+                oracle = move next_oracle
+            } else {
+                ring.clear()
+                oracle = []
+                oracle_bytes = 0
+            }
+        }
+    }
+}
+
+test "PacketRing differential verification matches reference oracle across wraparound configs" {
+    verify_packet_ring_config(4, 2, 0xCAFE_BABE_1234_5678, 300)
+    verify_packet_ring_config(16, 4, 0xDEAD_BEEF_9988_7766, 300)
+    verify_packet_ring_config(64, 8, 0x1357_9BDF_2468_ACE0, 300)
+}

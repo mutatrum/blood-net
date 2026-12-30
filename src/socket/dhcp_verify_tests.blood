@@ -1,0 +1,317 @@
+/// Exhaustive formal verification of `blood_net.socket.DhcpClient` (5-state RFC 2131 BFS model,
+/// live SUT refinement, option 54 echoing, bad-XID/MAC filtering, and liveness).
+namespace blood_net.socket
+
+priv fn dhcp_state_code(st: DhcpState) -> u8 {
+    match st {
+        .Discovering => 0
+        .Requesting => 1
+        .Bound => 2
+        .Renewing => 3
+        .Rebinding => 4
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DhcpModelState {
+    st_code: u8
+    has_config: bool
+}
+
+@derive(Copy, Eq)
+priv enum DhcpModelAct {
+    RxOfferValid
+    RxOfferBadXid
+    RxOfferBadMac
+    RxAckValid
+    RxNak
+    TimerT1
+    TimerT2
+    TimerExpire
+    Reset
+}
+
+priv fn all_dhcp_model_acts() -> [DhcpModelAct; 9] {
+    [
+        .RxOfferValid,
+        .RxOfferBadXid,
+        .RxOfferBadMac,
+        .RxAckValid,
+        .RxNak,
+        .TimerT1,
+        .TimerT2,
+        .TimerExpire,
+        .Reset,
+    ]
+}
+
+priv struct DhcpSutRunner {
+    client: DhcpClient
+    sockets: SocketSet
+    udp_h: SocketHandle
+    now_ms: u64
+    mac: blood_net.wire.MacAddr
+    server_ip: blood_net.wire.Ipv4Addr
+    offered_ip: blood_net.wire.Ipv4Addr
+}
+
+priv fn DhcpSutRunner.new() -> DhcpSutRunner {
+    let mac = blood_net.wire.MacAddr.new(0x02, 0xBB, 0xCC, 0xDD, 0xEE, 0x01)
+    let sockets = SocketSet.new(1)
+    let .Ok(udp_h) = try sockets.add_udp(UdpSocket.new(1024, 4, 1024, 4)) else {
+        assert false
+        return DhcpSutRunner {
+            client: DhcpClient.new(mac, 1),
+            sockets: SocketSet.new(0),
+            udp_h: SocketHandle { index: 0, generation: 0 },
+            now_ms: 0,
+            mac,
+            server_ip: blood_net.wire.Ipv4Addr.new(192, 168, 1, 1),
+            offered_ip: blood_net.wire.Ipv4Addr.new(192, 168, 1, 50),
+        }
+    }
+    let .Ok(_) = try sockets.udp_bind(udp_h, blood_net.wire.DHCP_CLIENT_PORT) else { assert false; return DhcpSutRunner { client: DhcpClient.new(mac, 1), sockets, udp_h, now_ms: 0, mac, server_ip: blood_net.wire.Ipv4Addr.new(192, 168, 1, 1), offered_ip: blood_net.wire.Ipv4Addr.new(192, 168, 1, 50) } }
+    let client = DhcpClient.new(mac, 0x424C_0001)
+    // Initial poll emits Discover
+    let ev = client.poll(100, mut sockets, udp_h)
+    assert ev is .NoChange
+    assert client.state() is .Discovering
+    DhcpSutRunner {
+        client,
+        sockets,
+        udp_h,
+        now_ms: 100,
+        mac,
+        server_ip: blood_net.wire.Ipv4Addr.new(192, 168, 1, 1),
+        offered_ip: blood_net.wire.Ipv4Addr.new(192, 168, 1, 50),
+    }
+}
+
+priv fn inject_dhcp_reply(
+    mut r: DhcpSutRunner,
+    msg_type: blood_net.wire.DhcpMessageType,
+    xid: u32,
+    mac: blood_net.wire.MacAddr
+) {
+    let pkt = blood_net.wire.DhcpPacket.empty(blood_net.wire.DHCP_OP_REPLY, xid, mac, msg_type)
+    pkt.your_ip = r.offered_ip
+    pkt.server_ip = r.server_ip
+    pkt.server_id = .Some(r.server_ip)
+    pkt.subnet_mask = .Some(blood_net.wire.Ipv4Addr.new(255, 255, 255, 0))
+    pkt.router = .Some(r.server_ip)
+    pkt.dns_servers[0] = r.server_ip
+    pkt.dns_count = 1
+    pkt.lease_time_s = .Some(60)
+    pkt.renewal_t1_s = .Some(30)
+    pkt.rebinding_t2_s = .Some(50)
+
+    let wire: [u8; 384] = [0; 384]
+    let .Ok(n) = try blood_net.wire.emit_dhcpv4(pkt, mut wire) else { assert false; return }
+    let remote = blood_net.wire.IpEndpoint.new(r.server_ip, blood_net.wire.DHCP_SERVER_PORT)
+    let delivered: bool = r.sockets.deliver_udp(
+        blood_net.wire.Ipv4Addr.broadcast(),
+        blood_net.wire.DHCP_CLIENT_PORT,
+        remote,
+        wire[0..n]
+    )
+    assert delivered
+}
+
+priv fn drain_dhcp_tx_and_check(mut r: DhcpSutRunner, expect_request: bool) {
+    let buf: [u8; 512] = [0; 512]
+    let saw_request: bool = false
+    while r.sockets.find_next_udp_tx(0) is .Some((slot, _src_port, meta)) {
+        let .Some(copied) = r.sockets.peek_udp_tx_payload(slot, mut buf[0..meta.len]) else { assert false; return }
+        let .Ok(pkt) = try blood_net.wire.parse_dhcpv4(buf[0..copied]) else { assert false; return }
+        assert pkt.op == blood_net.wire.DHCP_OP_REQUEST
+        assert pkt.client_mac == r.mac
+        if pkt.message_type is .Request {
+            saw_request = true
+            // RFC 2131: Request in Requesting must echo Server Identifier (option 54)
+            if r.client.state() is .Requesting {
+                assert pkt.server_id == .Some(r.server_ip)
+                assert pkt.requested_ip == .Some(r.offered_ip)
+            }
+        }
+        let _ = r.sockets.drop_udp_tx_front(slot)
+    }
+    if expect_request {
+        assert saw_request
+    }
+}
+
+priv fn apply_dhcp_action(mut r: DhcpSutRunner, act: DhcpModelAct) -> Option<DhcpModelState> {
+    let prev_st: DhcpState = r.client.state()
+    let prev_cfg: bool = r.client.config() is .Some(_)
+    drain_dhcp_tx_and_check(mut r, false)
+    r.now_ms += 100
+
+    match act {
+        .RxOfferValid => {
+            if !(prev_st is .Discovering) { return .None }
+            inject_dhcp_reply(mut r, .Offer, r.client.current_xid(), r.mac)
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .NoChange
+            assert r.client.state() is .Requesting
+            drain_dhcp_tx_and_check(mut r, true)
+        }
+        .RxOfferBadXid => {
+            if !(prev_st is .Discovering) { return .None }
+            inject_dhcp_reply(mut r, .Offer, r.client.current_xid() ^ 0xFFFF, r.mac)
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .NoChange
+            assert r.client.state() is .Discovering
+        }
+        .RxOfferBadMac => {
+            if !(prev_st is .Discovering) { return .None }
+            let wrong_mac = blood_net.wire.MacAddr.new(0x02, 0x00, 0x00, 0x00, 0x00, 0x99)
+            inject_dhcp_reply(mut r, .Offer, r.client.current_xid(), wrong_mac)
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .NoChange
+            assert r.client.state() is .Discovering
+        }
+        .RxAckValid => {
+            if !(prev_st is .Requesting | .Renewing | .Rebinding) { return .None }
+            inject_dhcp_reply(mut r, .Ack, r.client.current_xid(), r.mac)
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .Configured(_)
+            assert r.client.state() is .Bound
+            assert r.client.config() is .Some(_)
+        }
+        .RxNak => {
+            if !(prev_st is .Requesting | .Renewing | .Rebinding) { return .None }
+            inject_dhcp_reply(mut r, .Nak, r.client.current_xid(), r.mac)
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            if prev_cfg {
+                assert ev is .Deconfigured
+            } else {
+                assert ev is .NoChange
+            }
+            assert r.client.state() is .Discovering
+            assert r.client.config() is .None
+        }
+        .TimerT1 => {
+            if !(prev_st is .Bound) { return .None }
+            r.now_ms += 30_000
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .NoChange
+            assert r.client.state() is .Renewing
+            drain_dhcp_tx_and_check(mut r, true)
+        }
+        .TimerT2 => {
+            if !(prev_st is .Renewing) { return .None }
+            r.now_ms += 20_000
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .NoChange
+            assert r.client.state() is .Rebinding
+            drain_dhcp_tx_and_check(mut r, true)
+        }
+        .TimerExpire => {
+            if !(prev_st is .Bound | .Renewing | .Rebinding) { return .None }
+            r.now_ms += 65_000
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .Deconfigured
+            assert r.client.state() is .Discovering
+            assert r.client.config() is .None
+        }
+        .Reset => {
+            if prev_st is .Discovering && !prev_cfg { return .None }
+            r.client.reset(r.now_ms)
+            let ev = r.client.poll(r.now_ms, mut r.sockets, r.udp_h)
+            assert ev is .NoChange
+            assert r.client.state() is .Discovering
+            assert r.client.config() is .None
+        }
+    }
+
+    .Some(DhcpModelState {
+        st_code: dhcp_state_code(r.client.state()),
+        has_config: r.client.config() is .Some(_),
+    })
+}
+
+priv fn replay_dhcp_trace(trace: [DhcpModelAct]) -> DhcpSutRunner {
+    let r = DhcpSutRunner.new()
+    for i in 0u64..trace.len() {
+        let res = apply_dhcp_action(mut r, trace[i])
+        assert res is .Some(_)
+    }
+    r
+}
+
+test "DHCPv4 exhaustive BFS proves all 5 RFC 2131 states, SUT conformance, and liveness" {
+    let init = DhcpModelState { st_code: 0, has_config: false }
+    let states: Vec<DhcpModelState> = [init]
+    let parent_idx: Vec<u64> = [0]
+    let parent_act: Vec<DhcpModelAct> = [.Reset]
+    let visited: Map<DhcpModelState, u64> = Map.new()
+    visited.insert(init, 0)
+
+    let rev_src: Vec<u64> = []
+    let rev_dst: Vec<u64> = []
+    let acts: [DhcpModelAct; 9] = all_dhcp_model_acts()
+    let q_head: u64 = 0
+    let state_mask: u32 = 1u32 << 0
+
+    while q_head < states.len() {
+        let rev_trace: Vec<DhcpModelAct> = []
+        let cur: u64 = q_head
+        while cur > 0 {
+            rev_trace.push(parent_act[cur])
+            cur = parent_idx[cur]
+        }
+        let trace: Vec<DhcpModelAct> = Vec.with_capacity(rev_trace.len())
+        let ri: u64 = rev_trace.len()
+        while ri > 0 {
+            ri -= 1
+            trace.push(rev_trace[ri])
+        }
+
+        for ai in 0u64..9 {
+            let act: DhcpModelAct = acts[ai]
+            let r = replay_dhcp_trace(trace.view_of())
+            let .Some(next_s) = apply_dhcp_action(mut r, act) else { continue }
+            let dst_id: u64 = match try visited.get(next_s) {
+                .Ok(id) => id
+                .Err(_) => {
+                    let id: u64 = states.len()
+                    states.push(next_s)
+                    parent_idx.push(q_head)
+                    parent_act.push(act)
+                    visited.insert(next_s, id)
+                    state_mask |= (1u32 << next_s.st_code.to_u32())
+                    id
+                }
+            }
+            rev_src.push(q_head)
+            rev_dst.push(dst_id)
+        }
+        q_head += 1
+    }
+
+    // All 5 RFC 2131 states (bits 0..4) must be reached
+    assert state_mask == 0x1Fu32
+
+    // Liveness: every reachable state can reach Bound (code 2) AND every state can reach Discovering (code 0)
+    let n: u64 = states.len()
+    let can_bound: Vec<bool> = Vec.with_capacity(n)
+    let can_disc: Vec<bool> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        can_bound.push(states[i].st_code == 2)
+        can_disc.push(states[i].st_code == 0)
+    }
+    let changed: bool = true
+    while changed {
+        changed = false
+        for e in 0u64..rev_src.len() {
+            let s: u64 = rev_src[e]
+            let d: u64 = rev_dst[e]
+            if can_bound[d] && !can_bound[s] { can_bound[s] = true; changed = true }
+            if can_disc[d] && !can_disc[s] { can_disc[s] = true; changed = true }
+        }
+    }
+    for i in 0u64..n {
+        assert can_bound[i]
+        assert can_disc[i]
+    }
+}

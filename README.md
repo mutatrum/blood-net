@@ -42,7 +42,7 @@ blood-net/
 
 ## Quick Start (Host)
 
-Requires the Blood toolchain (`blood >= 0.0.25`). All 43 core tests run deterministically on both the VM and native backends with zero OS or network capabilities:
+Requires the Blood toolchain (`blood >= 0.0.25`). All 52 core and formal-verification tests run deterministically on both the VM and native backends with zero OS or network capabilities:
 
 ```bash
 blood check
@@ -94,6 +94,6 @@ Runs `blood_net` over `Medium.Ip` (RFC 1055 SLIP on USB-Serial-JTAG) with an on-
 
 ## Roadmap
 
-- **Phases 1 to 4 (Complete):** Core `NetDriver` + linear tokens, Ethernet II, SLIP, ARP, IPv4, ICMPv4, UDP, DHCPv4, DNS, 11-state RFC 793 TCP, Linux TAP harness, ESP32-S3 SLIP and raw-L2 Wi-Fi hardware verification.
+- **Phases 1 to 4 + Formal Verification (Complete):** Core `NetDriver` + linear tokens, Ethernet II, SLIP, ARP, IPv4, ICMPv4, UDP, DHCPv4, DNS, 11-state RFC 793 TCP, exhaustive BFS + SUT conformance verification (TCP 11-state & DHCPv4 5-state + backward liveness), `ByteRing`/`PacketRing` differential oracles, zero-alloc wire-codec fuzzing, Linux TAP harness, and ESP32-S3 SLIP & raw-L2 Wi-Fi hardware verification.
 - **Phase 5 (Planned):** IPv6 (RFC 8200, ICMPv6 / NDP / SLAAC, link-local `fe80::` over Wi-Fi) + 6LoWPAN (RFC 6282 `LOWPAN_IPHC`/`NHC`, RFC 4944 `FRAG1`/`FRAGN`, IEEE 802.15.4 & BLE IPSP RFC 7668).
-- **Future:** Pure-Blood TLS 1.3 (`pkg/tls`) over `blood_net` TCP, formal state-machine verification (`pkg/verify`), and separate external driver packages (W5500 SPI, `esp-hosted`).
+- **Future:** Pure-Blood TLS 1.3 (`pkg/tls`) over `blood_net` TCP and separate external driver packages (W5500 SPI, `esp-hosted`).
