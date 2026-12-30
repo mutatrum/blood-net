@@ -97,3 +97,7 @@ Runs `blood_net` over `Medium.Ip` (RFC 1055 SLIP on USB-Serial-JTAG) with an on-
 - **Phases 1 to 4 + Formal Verification (Complete):** Core `NetDriver` + linear tokens, Ethernet II, SLIP, ARP, IPv4, ICMPv4, UDP, DHCPv4, DNS, 11-state RFC 793 TCP, exhaustive BFS + SUT conformance verification (TCP 11-state & DHCPv4 5-state + backward liveness), `ByteRing`/`PacketRing` differential oracles, zero-alloc wire-codec fuzzing, Linux TAP harness, and ESP32-S3 SLIP & raw-L2 Wi-Fi hardware verification.
 - **Phase 5 (Planned):** IPv6 (RFC 8200, ICMPv6 / NDP / SLAAC, link-local `fe80::` over Wi-Fi) + 6LoWPAN (RFC 6282 `LOWPAN_IPHC`/`NHC`, RFC 4944 `FRAG1`/`FRAGN`, IEEE 802.15.4 & BLE IPSP RFC 7668).
 - **Future:** Pure-Blood TLS 1.3 (`pkg/tls`) over `blood_net` TCP and separate external driver packages (W5500 SPI, `esp-hosted`).
+
+## License
+
+Licensed under the [MIT License](LICENSE).
