@@ -1,4 +1,4 @@
-/// Fixed-capacity generational `SocketSet` (`blood_net.socket`).
+/// Fixed-capacity generational `SocketSet` managing UDP and TCP sockets (`blood_net.socket`).
 namespace blood_net.socket
 
 /// Generational handle identifying a socket inside a `SocketSet`.
@@ -8,9 +8,10 @@ pub struct SocketHandle {
     pub generation: u64
 }
 
-/// Any socket managed by `SocketSet` (extensible to TCP/DHCP/DNS in later phases).
+/// Any socket managed by `SocketSet`.
 pub enum Socket {
     Udp(UdpSocket)
+    Tcp(TcpSocket)
 }
 
 priv struct SocketSlot {
@@ -59,6 +60,19 @@ pub fn SocketSet.add_udp(mut set: SocketSet, move sock: UdpSocket) -> SocketHand
     fail .SocketTableFull
 }
 
+/// Inserts a `TcpSocket` into the first free slot and returns its generational `SocketHandle`.
+pub fn SocketSet.add_tcp(mut set: SocketSet, move sock: TcpSocket) -> SocketHandle fails { SocketError } {
+    for i in 0u64..set.slots.len() {
+        if set.slots[i].socket is .None {
+            let gen: u64 = set.slots[i].generation
+            set.slots[i].socket = .Some(.Tcp(move sock))
+            set.active_count += 1
+            return SocketHandle { index: i, generation: gen }
+        }
+    }
+    fail .SocketTableFull
+}
+
 /// Removes and returns the socket at `handle`, bumping the slot generation to invalidate stale handles.
 pub fn SocketSet.remove(mut set: SocketSet, handle: SocketHandle) -> Socket fails { SocketError } {
     if handle.index >= set.slots.len() { fail .InvalidHandle }
@@ -80,6 +94,10 @@ priv fn take_udp_slot(mut set: SocketSet, handle: SocketHandle) -> UdpSocket fai
     let taken: Option<Socket> = std.mem.replace(mut set.slots[handle.index].socket, .None)
     match move taken {
         .Some(.Udp(sock)) => sock
+        .Some(.Tcp(other)) => {
+            set.slots[handle.index].socket = .Some(.Tcp(move other))
+            fail .InvalidHandle
+        }
         .None => fail .InvalidHandle
     }
 }
@@ -87,6 +105,26 @@ priv fn take_udp_slot(mut set: SocketSet, handle: SocketHandle) -> UdpSocket fai
 priv fn put_udp_slot(mut set: SocketSet, index: u64, move sock: UdpSocket) {
     set.slots[index].socket = .Some(.Udp(move sock))
 }
+
+priv fn take_tcp_slot(mut set: SocketSet, handle: SocketHandle) -> TcpSocket fails { SocketError } {
+    if handle.index >= set.slots.len() { fail .InvalidHandle }
+    if set.slots[handle.index].generation != handle.generation { fail .InvalidHandle }
+    let taken: Option<Socket> = std.mem.replace(mut set.slots[handle.index].socket, .None)
+    match move taken {
+        .Some(.Tcp(sock)) => sock
+        .Some(.Udp(other)) => {
+            set.slots[handle.index].socket = .Some(.Udp(move other))
+            fail .InvalidHandle
+        }
+        .None => fail .InvalidHandle
+    }
+}
+
+priv fn put_tcp_slot(mut set: SocketSet, index: u64, move sock: TcpSocket) {
+    set.slots[index].socket = .Some(.Tcp(move sock))
+}
+
+// --- UDP socket accessors ---
 
 pub fn SocketSet.udp_bind(mut set: SocketSet, handle: SocketHandle, port: u16) fails { SocketError } {
     let sock = take_udp_slot(mut set, handle)?
@@ -148,7 +186,7 @@ pub fn SocketSet.udp_can_recv(set: SocketSet, handle: SocketHandle) -> bool {
     if set.slots[handle.index].generation != handle.generation { return false }
     match set.slots[handle.index].socket {
         .Some(.Udp(sock)) => sock.can_recv()
-        .None => false
+        _ => false
     }
 }
 
@@ -157,12 +195,146 @@ pub fn SocketSet.udp_can_send(set: SocketSet, handle: SocketHandle, payload_len:
     if set.slots[handle.index].generation != handle.generation { return false }
     match set.slots[handle.index].socket {
         .Some(.Udp(sock)) => sock.can_send(payload_len)
-        .None => false
+        _ => false
     }
 }
 
+// --- TCP socket accessors ---
+
+pub fn SocketSet.tcp_listen(
+    mut set: SocketSet,
+    handle: SocketHandle,
+    port: u16,
+    initial_seq: u32
+) fails { SocketError, TcpError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    let res: Result<(), TcpError> = try sock.listen(port, initial_seq)
+    put_tcp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.tcp_connect(
+    mut set: SocketSet,
+    handle: SocketHandle,
+    local_port: u16,
+    remote: blood_net.wire.IpEndpoint,
+    initial_seq: u32
+) fails { SocketError, TcpError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    let res: Result<(), TcpError> = try sock.connect(local_port, remote, initial_seq)
+    put_tcp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(_) => ()
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.tcp_send(
+    mut set: SocketSet,
+    handle: SocketHandle,
+    data: [u8]
+) -> u64 fails { SocketError, TcpError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    let res: Result<u64, TcpError> = try sock.send(data)
+    put_tcp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(n) => n
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.tcp_recv(
+    mut set: SocketSet,
+    handle: SocketHandle,
+    mut dst: [u8]
+) -> u64 fails { SocketError, TcpError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    let res: Result<u64, TcpError> = try sock.recv(mut dst)
+    put_tcp_slot(mut set, handle.index, move sock)
+    match res {
+        .Ok(n) => n
+        .Err(err) => fail err
+    }
+}
+
+pub fn SocketSet.tcp_close(mut set: SocketSet, handle: SocketHandle) fails { SocketError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    sock.close()
+    put_tcp_slot(mut set, handle.index, move sock)
+}
+
+pub fn SocketSet.tcp_abort(mut set: SocketSet, handle: SocketHandle) fails { SocketError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    sock.abort()
+    put_tcp_slot(mut set, handle.index, move sock)
+}
+
+pub fn SocketSet.tcp_set_time_wait_ms(mut set: SocketSet, handle: SocketHandle, ms: u64) fails { SocketError } {
+    let sock = take_tcp_slot(mut set, handle)?
+    sock.set_time_wait_ms(ms)
+    put_tcp_slot(mut set, handle.index, move sock)
+}
+
+pub fn SocketSet.tcp_state(set: SocketSet, handle: SocketHandle) -> TcpState {
+    if handle.index >= set.slots.len() { return .Closed }
+    if set.slots[handle.index].generation != handle.generation { return .Closed }
+    match set.slots[handle.index].socket {
+        .Some(.Tcp(sock)) => sock.state()
+        _ => .Closed
+    }
+}
+
+pub fn SocketSet.tcp_can_recv(set: SocketSet, handle: SocketHandle) -> bool {
+    if handle.index >= set.slots.len() { return false }
+    if set.slots[handle.index].generation != handle.generation { return false }
+    match set.slots[handle.index].socket {
+        .Some(.Tcp(sock)) => sock.can_recv()
+        _ => false
+    }
+}
+
+pub fn SocketSet.tcp_can_send(set: SocketSet, handle: SocketHandle) -> bool {
+    if handle.index >= set.slots.len() { return false }
+    if set.slots[handle.index].generation != handle.generation { return false }
+    match set.slots[handle.index].socket {
+        .Some(.Tcp(sock)) => sock.can_send()
+        _ => false
+    }
+}
+
+pub fn SocketSet.tcp_may_recv(set: SocketSet, handle: SocketHandle) -> bool {
+    if handle.index >= set.slots.len() { return false }
+    if set.slots[handle.index].generation != handle.generation { return false }
+    match set.slots[handle.index].socket {
+        .Some(.Tcp(sock)) => sock.may_recv()
+        _ => false
+    }
+}
+
+pub fn SocketSet.tcp_may_send(set: SocketSet, handle: SocketHandle) -> bool {
+    if handle.index >= set.slots.len() { return false }
+    if set.slots[handle.index].generation != handle.generation { return false }
+    match set.slots[handle.index].socket {
+        .Some(.Tcp(sock)) => sock.may_send()
+        _ => false
+    }
+}
+
+pub fn SocketSet.tcp_remote_endpoint(set: SocketSet, handle: SocketHandle) -> Option<blood_net.wire.IpEndpoint> {
+    if handle.index >= set.slots.len() { return .None }
+    if set.slots[handle.index].generation != handle.generation { return .None }
+    match set.slots[handle.index].socket {
+        .Some(.Tcp(sock)) => sock.remote_endpoint()
+        _ => .None
+    }
+}
+
+// --- Interface.poll internal dispatch hooks ---
+
 /// Delivers an inbound UDP datagram to the first bound socket matching `(dst_ip, dst_port)`.
-/// Returns `true` if delivered.
 pub fn SocketSet.deliver_udp(
     mut set: SocketSet,
     dst_ip: blood_net.wire.Ipv4Addr,
@@ -173,7 +345,7 @@ pub fn SocketSet.deliver_udp(
     for i in 0u64..set.slots.len() {
         let matches: bool = match set.slots[i].socket {
             .Some(.Udp(sock)) => sock.matches_dst(dst_ip, dst_port)
-            .None => false
+            _ => false
         }
         if matches {
             let taken: Option<Socket> = std.mem.replace(mut set.slots[i].socket, .None)
@@ -183,6 +355,7 @@ pub fn SocketSet.deliver_udp(
                     put_udp_slot(mut set, i, move sock)
                     return ok
                 }
+                .Some(.Tcp(other)) => put_tcp_slot(mut set, i, move other)
                 .None => ()
             }
         }
@@ -191,7 +364,6 @@ pub fn SocketSet.deliver_udp(
 }
 
 /// Finds the first UDP socket (at or after `start_slot`) with a queued outbound datagram.
-/// Returns `.Some((slot_index, local_port, PacketMeta))`.
 pub fn SocketSet.find_next_udp_tx(
     set: SocketSet,
     start_slot: u64
@@ -207,7 +379,7 @@ pub fn SocketSet.find_next_udp_tx(
                     }
                 }
             }
-            .None => ()
+            _ => ()
         }
         i += 1
     }
@@ -223,7 +395,7 @@ pub fn SocketSet.peek_udp_tx_payload(set: SocketSet, slot_index: u64, mut dst: [
             let .Some((_remote, len)) = opt else { return .None }
             .Some(len)
         }
-        .None => .None
+        _ => .None
     }
 }
 
@@ -237,6 +409,137 @@ pub fn SocketSet.drop_udp_tx_front(mut set: SocketSet, slot_index: u64) -> bool 
             put_udp_slot(mut set, slot_index, move sock)
             ok
         }
+        .Some(.Tcp(other)) => {
+            put_tcp_slot(mut set, slot_index, move other)
+            false
+        }
         .None => false
+    }
+}
+
+/// Delivers an inbound TCP segment to the matching active socket or passive listener.
+/// Returns `.SendRst` for unmatched non-RST segments per RFC 793.
+pub fn SocketSet.deliver_tcp(
+    mut set: SocketSet,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    remote: blood_net.wire.IpEndpoint,
+    hdr: blood_net.wire.TcpHeader,
+    payload: [u8],
+    iface_mtu: u64,
+    now_ms: u64
+) -> TcpRxAction {
+    let n: u64 = set.slots.len()
+
+    // Pass 1: exact active 4-tuple match
+    for i in 0u64..n {
+        let is_active_match: bool = match set.slots[i].socket {
+            .Some(.Tcp(sock)) => sock.matches_active(dst_ip, hdr.dst_port, remote)
+            _ => false
+        }
+        if is_active_match {
+            let taken: Option<Socket> = std.mem.replace(mut set.slots[i].socket, .None)
+            match move taken {
+                .Some(.Tcp(sock)) => {
+                    let act = sock.process_rx(remote, hdr, payload, iface_mtu, now_ms)
+                    put_tcp_slot(mut set, i, move sock)
+                    return act
+                }
+                .Some(.Udp(other)) => put_udp_slot(mut set, i, move other)
+                .None => ()
+            }
+        }
+    }
+
+    // Pass 2: passive Listen match
+    for i in 0u64..n {
+        let is_listen_match: bool = match set.slots[i].socket {
+            .Some(.Tcp(sock)) => sock.matches_listen(dst_ip, hdr.dst_port)
+            _ => false
+        }
+        if is_listen_match {
+            let taken: Option<Socket> = std.mem.replace(mut set.slots[i].socket, .None)
+            match move taken {
+                .Some(.Tcp(sock)) => {
+                    let act = sock.process_rx(remote, hdr, payload, iface_mtu, now_ms)
+                    put_tcp_slot(mut set, i, move sock)
+                    return act
+                }
+                .Some(.Udp(other)) => put_udp_slot(mut set, i, move other)
+                .None => ()
+            }
+        }
+    }
+
+    // No matching socket: stateless RFC 793 RST (never responds to RST)
+    match build_stateless_tcp_rst(hdr, payload.len()) {
+        .Some(rst) => .SendRst(rst)
+        .None => .None
+    }
+}
+
+/// Advances RTO and TIME_WAIT timers across all TCP sockets.
+pub fn SocketSet.poll_tcp_timers(mut set: SocketSet, now_ms: u64) -> bool {
+    let any_changed: bool = false
+    for i in 0u64..set.slots.len() {
+        let is_tcp: bool = set.slots[i].socket is .Some(.Tcp(_))
+        if is_tcp {
+            let taken: Option<Socket> = std.mem.replace(mut set.slots[i].socket, .None)
+            match move taken {
+                .Some(.Tcp(sock)) => {
+                    if sock.poll_timers(now_ms) {
+                        any_changed = true
+                    }
+                    put_tcp_slot(mut set, i, move sock)
+                }
+                .Some(.Udp(other)) => put_udp_slot(mut set, i, move other)
+                .None => ()
+            }
+        }
+    }
+    any_changed
+}
+
+/// Finds the next TCP socket (at or after `start_slot`) ready to transmit a segment.
+pub fn SocketSet.find_next_tcp_tx(
+    set: SocketSet,
+    start_slot: u64,
+    iface_mtu: u64
+) -> Option<(u64, TcpTxPlan)> {
+    let n: u64 = set.slots.len()
+    let i: u64 = start_slot
+    while i < n {
+        match set.slots[i].socket {
+            .Some(.Tcp(sock)) => {
+                if sock.poll_tx(iface_mtu) is .Some(plan) {
+                    return .Some((i, plan))
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Copies outbound TCP payload bytes from `slot_index`'s TX ring at `offset` into `dst`.
+pub fn SocketSet.peek_tcp_tx_payload(set: SocketSet, slot_index: u64, offset: u64, mut dst: [u8]) -> u64 {
+    if slot_index >= set.slots.len() { return 0 }
+    match set.slots[slot_index].socket {
+        .Some(.Tcp(sock)) => sock.peek_tx_payload(offset, mut dst)
+        _ => 0
+    }
+}
+
+/// Commits sequence numbers and RTO timer state after a planned TCP segment was transmitted.
+pub fn SocketSet.commit_tcp_tx(mut set: SocketSet, slot_index: u64, plan: TcpTxPlan, now_ms: u64) {
+    if slot_index >= set.slots.len() { return }
+    let taken: Option<Socket> = std.mem.replace(mut set.slots[slot_index].socket, .None)
+    match move taken {
+        .Some(.Tcp(sock)) => {
+            sock.commit_tx(plan, now_ms)
+            put_tcp_slot(mut set, slot_index, move sock)
+        }
+        .Some(.Udp(other)) => put_udp_slot(mut set, slot_index, move other)
+        .None => ()
     }
 }

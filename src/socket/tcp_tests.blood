@@ -1,0 +1,328 @@
+namespace blood_net.socket
+
+priv fn pump_link(mut a: blood_net.driver.MockDriver, mut b: blood_net.driver.MockDriver) -> u64 {
+    let buf: [u8; 1536] = [0; 1536]
+    let moved: u64 = 0
+    while a.pop_tx(mut buf) is .Some(n) {
+        if b.inject_rx(buf[0..n]) {
+            moved += 1
+        }
+    }
+    moved
+}
+
+@budget(max_heap_allocs: 0)
+priv fn check_byte_ring_zero_alloc(mut r: ByteRing) -> bool {
+    let out: [u8; 16] = [0; 16]
+    assert r.enqueue(b"abcdef") == 6
+    assert r.dequeue(mut out[0..4]) == 4
+    assert out[0] == 'a' && out[3] == 'd'
+    // Enqueue 8 bytes into 10-byte ring (wraps across end!)
+    assert r.enqueue(b"01234567") == 8
+    assert r.len() == 10 && r.is_full()
+    // Peek at offset 3 ("1234") without consuming
+    assert r.peek_at(3, mut out[0..4]) == 4
+    assert out[0] == '1' && out[3] == '4'
+    assert r.discard(2) == 2 // drops "ef"
+    assert r.dequeue(mut out[0..8]) == 8
+    assert out[0] == '0' && out[7] == '7'
+    assert r.is_empty()
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_tcp_full_lifecycle_zero_alloc(
+    mut cli_if: blood_net.iface.Interface,
+    mut cli_drv: blood_net.driver.MockDriver,
+    mut cli_socks: SocketSet,
+    cli_h: SocketHandle,
+    mut srv_if: blood_net.iface.Interface,
+    mut srv_drv: blood_net.driver.MockDriver,
+    mut srv_socks: SocketSet,
+    srv_h: SocketHandle,
+    srv_ip: blood_net.wire.Ipv4Addr
+) -> bool fails { SocketError, TcpError } {
+    // 1. Listen + Active Connect with ISN near u32::MAX to test sequence wrap-around!
+    srv_socks.tcp_listen(srv_h, 7001, 0xFFFF_FFFAu32)?
+    cli_socks.tcp_connect(cli_h, 40001, blood_net.wire.IpEndpoint.new(srv_ip, 7001), 0xFFFF_FFF0u32)?
+    assert srv_socks.tcp_state(srv_h) == TcpState.Listen
+    assert cli_socks.tcp_state(cli_h) == TcpState.SynSent
+
+    // Drive 3-way handshake
+    let t: u64 = 100
+    for _ in 0u64..6 {
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        t += 10
+    }
+    assert cli_socks.tcp_state(cli_h) == TcpState.Established
+    assert srv_socks.tcp_state(srv_h) == TcpState.Established
+
+    // 2. Multi-segment streaming transfer (250 bytes over MTU=120 -> MSS=80 -> 4 segments, crossing seq=0!)
+    let payload: [u8; 250] = [0; 250]
+    for i in 0u64..250 {
+        payload[i] = ((i * 7 + 3) % 251).to_u8()
+    }
+    assert cli_socks.tcp_send(cli_h, payload)? == 250
+
+    let received: [u8; 256] = [0; 256]
+    let got_total: u64 = 0
+    for _ in 0u64..12 {
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        if srv_socks.tcp_can_recv(srv_h) {
+            let n = srv_socks.tcp_recv(srv_h, mut received[got_total..256])?
+            got_total += n
+        }
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        t += 10
+    }
+    assert got_total == 250
+    for i in 0u64..250 {
+        assert received[i] == payload[i]
+    }
+
+    // 3. Server echoes back 100 bytes
+    assert srv_socks.tcp_send(srv_h, received[0..100])? == 100
+    let cli_rx: [u8; 128] = [0; 128]
+    let cli_got: u64 = 0
+    for _ in 0u64..10 {
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        if cli_socks.tcp_can_recv(cli_h) {
+            cli_got += cli_socks.tcp_recv(cli_h, mut cli_rx[cli_got..128])?
+        }
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        t += 10
+    }
+    assert cli_got == 100
+    for i in 0u64..100 {
+        assert cli_rx[i] == payload[i]
+    }
+
+    // 4. Graceful 4-way FIN teardown (client closes first -> FinWait1 -> FinWait2; server -> CloseWait -> LastAck -> Closed)
+    cli_socks.tcp_close(cli_h)?
+    assert cli_socks.tcp_state(cli_h) == TcpState.FinWait1
+    for _ in 0u64..4 {
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        t += 10
+    }
+    assert cli_socks.tcp_state(cli_h) == TcpState.FinWait2
+    assert srv_socks.tcp_state(srv_h) == TcpState.CloseWait
+
+    srv_socks.tcp_close(srv_h)?
+    assert srv_socks.tcp_state(srv_h) == TcpState.LastAck
+    for _ in 0u64..4 {
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        t += 10
+    }
+    assert srv_socks.tcp_state(srv_h) == TcpState.Closed
+    assert cli_socks.tcp_state(cli_h) == TcpState.TimeWait
+
+    // 5. Advance past TIME_WAIT -> Closed
+    t += 500
+    let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+    assert cli_socks.tcp_state(cli_h) == TcpState.Closed
+    true
+}
+
+test "ByteRing wrap-around, peek_at, and discard are zero-alloc" {
+    let r = ByteRing.new(10)
+    assert check_byte_ring_zero_alloc(mut r)
+}
+
+test "TCP handshake, multi-segment wrap-around stream, and 4-way FIN teardown run with zero allocs" {
+    let cli_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 1)
+    let srv_ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let cli_cidr = blood_net.wire.Ipv4Cidr.new(cli_ip, 24)?
+    let srv_cidr = blood_net.wire.Ipv4Cidr.new(srv_ip, 24)?
+
+    let cli_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cli_cidr, .None))
+    let srv_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(srv_cidr, .None))
+    // Small MTU=120 forces MSS=80 so 250 bytes splits across 4 TCP segments!
+    let cli_drv = blood_net.driver.MockDriver.ip(120)
+    let srv_drv = blood_net.driver.MockDriver.ip(120)
+
+    let cli_socks = SocketSet.new(1)
+    let srv_socks = SocketSet.new(1)
+    let cli_h = cli_socks.add_tcp(TcpSocket.new(512, 512))?
+    let srv_h = srv_socks.add_tcp(TcpSocket.new(512, 512))?
+    cli_socks.tcp_set_time_wait_ms(cli_h, 200)?
+    srv_socks.tcp_set_time_wait_ms(srv_h, 200)?
+
+    let before: u64 = std.perf.heap_allocs()
+    assert run_tcp_full_lifecycle_zero_alloc(
+        mut cli_if, mut cli_drv, mut cli_socks, cli_h,
+        mut srv_if, mut srv_drv, mut srv_socks, srv_h,
+        srv_ip
+    )?
+    assert std.perf.heap_allocs() == before
+}
+
+test "TCP recovers from packet loss via RTO retransmission and OOO dup-ACK" {
+    let cli_ip = blood_net.wire.Ipv4Addr.new(10, 1, 0, 1)
+    let srv_ip = blood_net.wire.Ipv4Addr.new(10, 1, 0, 2)
+    let cli_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(blood_net.wire.Ipv4Cidr.new(cli_ip, 24)?, .None))
+    let srv_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(blood_net.wire.Ipv4Cidr.new(srv_ip, 24)?, .None))
+    let cli_drv = blood_net.driver.MockDriver.ip(120) // MSS=80
+    let srv_drv = blood_net.driver.MockDriver.ip(120)
+
+    let cli_socks = SocketSet.new(1)
+    let srv_socks = SocketSet.new(1)
+    let cli_h = cli_socks.add_tcp(TcpSocket.new(512, 512))?
+    let srv_h = srv_socks.add_tcp(TcpSocket.new(512, 512))?
+    srv_socks.tcp_listen(srv_h, 80, 1000)?
+    cli_socks.tcp_connect(cli_h, 50000, blood_net.wire.IpEndpoint.new(srv_ip, 80), 2000)?
+
+    let t: u64 = 0
+    for _ in 0u64..4 {
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        t += 10
+    }
+    assert cli_socks.tcp_state(cli_h) == TcpState.Established
+
+    // Send 120 bytes -> 2 segments (80 B + 40 B). Drop segment 1 and deliver segment 2 (out-of-order)!
+    let data: [u8; 120] = [0; 120]
+    for i in 0u64..120 { data[i] = (i % 256).to_u8() }
+    assert cli_socks.tcp_send(cli_h, data)? == 120
+    let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+
+    let seg1: [u8; 256] = [0; 256]
+    let seg2: [u8; 256] = [0; 256]
+    let .Some(_n1) = cli_drv.pop_tx(mut seg1) else { assert false; return } // DROPPED!
+    let .Some(n2) = cli_drv.pop_tx(mut seg2) else { assert false; return }
+    assert srv_drv.inject_rx(seg2[0..n2])
+
+    // Server receives OOO segment 2 -> must drop it and emit a dup-ACK for rcv_nxt (2001)
+    let r_ooo = srv_if.poll(t + 5, mut srv_drv, mut srv_socks)
+    assert r_ooo.tx_frames == 1
+    assert !srv_socks.tcp_can_recv(srv_h)
+    let _ = pump_link(mut srv_drv, mut cli_drv)
+
+    // Advance past RTO (200 ms) -> client retransmits segment 1 + segment 2!
+    t += 250
+    let rx: [u8; 128] = [0; 128]
+    let got: u64 = 0
+    for _ in 0u64..6 {
+        let _ = cli_if.poll(t, mut cli_drv, mut cli_socks)
+        let _ = pump_link(mut cli_drv, mut srv_drv)
+        let _ = srv_if.poll(t, mut srv_drv, mut srv_socks)
+        if srv_socks.tcp_can_recv(srv_h) {
+            got += srv_socks.tcp_recv(srv_h, mut rx[got..128])?
+        }
+        let _ = pump_link(mut srv_drv, mut cli_drv)
+        t += 10
+    }
+    assert got == 120
+    for i in 0u64..120 { assert rx[i] == data[i] }
+}
+
+test "TCP stateless RST rules and simultaneous FIN close" {
+    let srv_ip = blood_net.wire.Ipv4Addr.new(10, 2, 0, 2)
+    let peer_ip = blood_net.wire.Ipv4Addr.new(10, 2, 0, 1)
+    let srv_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(blood_net.wire.Ipv4Cidr.new(srv_ip, 24)?, .None))
+    let srv_drv = blood_net.driver.MockDriver.ip(1500)
+    let srv_socks = SocketSet.new(1)
+
+    // 1. SYN to closed port -> expects RST|ACK with seq=0, ack=syn.seq+1
+    let pkt: [u8; 64] = [0; 64]
+    let syn_hdr = blood_net.wire.TcpHeader {
+        src_port: 44444,
+        dst_port: 9999,
+        seq: blood_net.wire.TcpSeq.new(12345),
+        ack: blood_net.wire.TcpSeq.new(0),
+        header_len: 20,
+        flags: blood_net.wire.TCP_FLAG_SYN,
+        window: 4096,
+        checksum: 0,
+        mss: .None,
+    }
+    let ip_h = blood_net.wire.Ipv4Header.new(peer_ip, srv_ip, .Tcp, 20, 1, 64)?
+    let _ = blood_net.wire.emit_ipv4(ip_h, mut pkt[0..20])?
+    let _ = blood_net.wire.emit_tcp(peer_ip, srv_ip, syn_hdr, b"", mut pkt[20..40])?
+    assert srv_drv.inject_rx(pkt[0..40])
+    let r1 = srv_if.poll(10, mut srv_drv, mut srv_socks)
+    assert r1.tx_frames == 1
+
+    let out: [u8; 64] = [0; 64]
+    let .Some(n1) = srv_drv.pop_tx(mut out) else { assert false; return }
+    let rst1 = blood_net.wire.parse_tcp(srv_ip, peer_ip, out[20..n1])?
+    assert rst1.flags == (blood_net.wire.TCP_FLAG_RST | blood_net.wire.TCP_FLAG_ACK)
+    assert rst1.seq.raw == 0 && rst1.ack.raw == 12346
+
+    // 2. Pure ACK to closed port -> expects RST (no ACK) with seq=incoming.ack
+    let ack_hdr = blood_net.wire.TcpHeader {
+        flags: blood_net.wire.TCP_FLAG_ACK,
+        ack: blood_net.wire.TcpSeq.new(77777),
+        ..syn_hdr
+    }
+    let _ = blood_net.wire.emit_tcp(peer_ip, srv_ip, ack_hdr, b"", mut pkt[20..40])?
+    assert srv_drv.inject_rx(pkt[0..40])
+    let r2 = srv_if.poll(20, mut srv_drv, mut srv_socks)
+    assert r2.tx_frames == 1
+    let .Some(n2) = srv_drv.pop_tx(mut out) else { assert false; return }
+    let rst2 = blood_net.wire.parse_tcp(srv_ip, peer_ip, out[20..n2])?
+    assert rst2.flags == blood_net.wire.TCP_FLAG_RST && rst2.seq.raw == 77777 && rst2.ack.raw == 0
+
+    // 3. RST to closed port -> MUST produce 0 TX frames (never reply to RST with RST!)
+    let rst_in = blood_net.wire.TcpHeader { flags: blood_net.wire.TCP_FLAG_RST, ..syn_hdr }
+    let _ = blood_net.wire.emit_tcp(peer_ip, srv_ip, rst_in, b"", mut pkt[20..40])?
+    assert srv_drv.inject_rx(pkt[0..40])
+    let r3 = srv_if.poll(30, mut srv_drv, mut srv_socks)
+    assert r3.tx_frames == 0
+
+    // 4. Simultaneous FIN close (FinWait1 -> Closing -> TimeWait -> Closed)
+    let a_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(blood_net.wire.Ipv4Cidr.new(peer_ip, 24)?, .None))
+    let b_if = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(blood_net.wire.Ipv4Cidr.new(srv_ip, 24)?, .None))
+    let a_drv = blood_net.driver.MockDriver.ip(1500)
+    let b_drv = blood_net.driver.MockDriver.ip(1500)
+    let a_socks = SocketSet.new(1)
+    let b_socks = SocketSet.new(1)
+    let ah = a_socks.add_tcp(TcpSocket.new(256, 256))?
+    let bh = b_socks.add_tcp(TcpSocket.new(256, 256))?
+    a_socks.tcp_set_time_wait_ms(ah, 100)?
+    b_socks.tcp_set_time_wait_ms(bh, 100)?
+    b_socks.tcp_listen(bh, 7001, 500)?
+    a_socks.tcp_connect(ah, 41000, blood_net.wire.IpEndpoint.new(srv_ip, 7001), 600)?
+
+    let t: u64 = 0
+    for _ in 0u64..4 {
+        let _ = a_if.poll(t, mut a_drv, mut a_socks)
+        let _ = pump_link(mut a_drv, mut b_drv)
+        let _ = b_if.poll(t, mut b_drv, mut b_socks)
+        let _ = pump_link(mut b_drv, mut a_drv)
+        t += 10
+    }
+    assert a_socks.tcp_state(ah) == TcpState.Established && b_socks.tcp_state(bh) == TcpState.Established
+
+    // Both call close() before exchanging FINs -> both send FIN simultaneously -> Closing -> TimeWait!
+    a_socks.tcp_close(ah)?
+    b_socks.tcp_close(bh)?
+    let _ = a_if.poll(t, mut a_drv, mut a_socks)
+    let _ = b_if.poll(t, mut b_drv, mut b_socks)
+    let _ = pump_link(mut a_drv, mut b_drv)
+    let _ = pump_link(mut b_drv, mut a_drv)
+    t += 10
+    let _ = a_if.poll(t, mut a_drv, mut a_socks)
+    let _ = b_if.poll(t, mut b_drv, mut b_socks)
+    assert a_socks.tcp_state(ah) == TcpState.Closing && b_socks.tcp_state(bh) == TcpState.Closing
+    let _ = pump_link(mut a_drv, mut b_drv)
+    let _ = pump_link(mut b_drv, mut a_drv)
+    t += 10
+    let _ = a_if.poll(t, mut a_drv, mut a_socks)
+    let _ = b_if.poll(t, mut b_drv, mut b_socks)
+    assert a_socks.tcp_state(ah) == TcpState.TimeWait && b_socks.tcp_state(bh) == TcpState.TimeWait
+}

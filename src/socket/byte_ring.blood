@@ -1,0 +1,104 @@
+/// Fixed-capacity wrap-around byte-stream ring buffer for TCP RX/TX (`blood_net.socket`).
+namespace blood_net.socket
+
+/// Caller-sized wrap-around byte-stream ring buffer.
+///
+/// Storage is allocated once upfront (or passed in via `from_storage`).
+/// All runtime operations (`enqueue`, `dequeue`, `peek_at`, `discard`, `clear`)
+/// allocate zero heap memory.
+pub struct ByteRing {
+    priv data: Vec<u8>
+    priv head: u64
+    priv len: u64
+}
+
+pub fn ByteRing.from_storage(move data: Vec<u8>) -> ByteRing {
+    ByteRing { data, head: 0, len: 0 }
+}
+
+pub fn ByteRing.new(capacity: u64) -> ByteRing {
+    let data: Vec<u8> = Vec.with_capacity(capacity)
+    for _ in 0u64..capacity {
+        data.push(0)
+    }
+    ByteRing.from_storage(move data)
+}
+
+pub fn ByteRing.capacity(r: ByteRing) -> u64 {
+    r.data.len()
+}
+
+pub fn ByteRing.len(r: ByteRing) -> u64 {
+    r.len
+}
+
+pub fn ByteRing.free_space(r: ByteRing) -> u64 {
+    r.data.len() - r.len
+}
+
+pub fn ByteRing.is_empty(r: ByteRing) -> bool {
+    r.len == 0
+}
+
+pub fn ByteRing.is_full(r: ByteRing) -> bool {
+    r.len >= r.data.len()
+}
+
+pub fn ByteRing.clear(mut r: ByteRing) {
+    r.head = 0
+    r.len = 0
+}
+
+/// Appends up to `min(src.len(), r.free_space())` bytes into `r` and returns bytes written.
+pub fn ByteRing.enqueue(mut r: ByteRing, src: [u8]) -> u64 {
+    let cap: u64 = r.data.len()
+    let avail: u64 = cap - r.len
+    let n: u64 = if src.len() < avail { src.len() } else { avail }
+    if n == 0 || cap == 0 { return 0 }
+
+    let tail: u64 = (r.head + r.len) % cap
+    let first: u64 = if cap - tail < n { cap - tail } else { n }
+    let dst_all: [u8] = r.data.view_of_mut()
+    let _ = std.slice.copy_bytes(mut dst_all[tail..tail + first], src[0..first])
+    if first < n {
+        let rem: u64 = n - first
+        let _ = std.slice.copy_bytes(mut dst_all[0..rem], src[first..n])
+    }
+    r.len += n
+    n
+}
+
+/// Copies up to `min(dst.len(), r.len - offset)` bytes starting at `offset` without consuming them.
+/// Used by TCP TX to emit new segments and RTO retransmissions directly into `driver.tx_consume`.
+pub fn ByteRing.peek_at(r: ByteRing, offset: u64, mut dst: [u8]) -> u64 {
+    let cap: u64 = r.data.len()
+    if cap == 0 || offset >= r.len || dst.len() == 0 { return 0 }
+    let avail: u64 = r.len - offset
+    let n: u64 = if dst.len() < avail { dst.len() } else { avail }
+    let start: u64 = (r.head + offset) % cap
+    let first: u64 = if cap - start < n { cap - start } else { n }
+    let src_all: [u8] = r.data.view_of()
+    let _ = std.slice.copy_bytes(mut dst[0..first], src_all[start..start + first])
+    if first < n {
+        let rem: u64 = n - first
+        let _ = std.slice.copy_bytes(mut dst[first..n], src_all[0..rem])
+    }
+    n
+}
+
+/// Advances the read head by `min(count, r.len)` bytes and returns bytes discarded.
+pub fn ByteRing.discard(mut r: ByteRing, count: u64) -> u64 {
+    let cap: u64 = r.data.len()
+    let n: u64 = if count < r.len { count } else { r.len }
+    if n == 0 || cap == 0 { return 0 }
+    r.head = (r.head + n) % cap
+    r.len -= n
+    n
+}
+
+/// Reads and consumes up to `min(dst.len(), r.len)` bytes into `dst` and returns bytes read.
+pub fn ByteRing.dequeue(mut r: ByteRing, mut dst: [u8]) -> u64 {
+    let n: u64 = r.peek_at(0, mut dst)
+    let _ = r.discard(n)
+    n
+}

@@ -197,12 +197,18 @@ priv fn run_tap_main() -> u8 needs { TapIo, std.sys.Env, std.sys.Stdio } {
     let sockets = blood_net.socket.SocketSet.new(4)
     let .Ok(echo_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(4096, 8, 4096, 8)) else { return 3 }
     let .Ok(_) = try sockets.udp_bind(echo_h, 7000) else { return 4 }
+    let .Ok(tcp_h) = try sockets.add_tcp(blood_net.socket.TcpSocket.new(4096, 4096)) else { return 5 }
+    let .Ok(_) = try sockets.tcp_set_time_wait_ms(tcp_h, 1_000) else { return 6 }
+    let tcp_isn: u32 = 0x1000_0000u32
+    let listen_opt: Option<()> = try sockets.tcp_listen(tcp_h, 7001, tcp_isn)
+    if listen_opt is .None { return 7 }
 
-    write_line("blood_net_tap ready: dev=$tap_name ip=10.77.0.2/24 gw=10.77.0.1 udp_echo=7000\n")
+    write_line("blood_net_tap ready: dev=$tap_name ip=10.77.0.2/24 gw=10.77.0.1 udp_echo=7000 tcp_echo=7001\n")
 
     let rx_buf: [u8; 1536] = [0; 1536]
     let tx_buf: [u8; 1536] = [0; 1536]
     let echo_buf: [u8; 1472] = [0; 1472]
+    let tcp_buf: [u8; 1460] = [0; 1460]
 
     while true {
         let _ = TapIo.poll_wait(fd, 10)
@@ -230,6 +236,25 @@ priv fn run_tap_main() -> u8 needs { TapIo, std.sys.Env, std.sys.Stdio } {
                 .Ok(.None) => break
                 .Err(_) => break
             }
+        }
+
+        // Echo TCP byte stream on port 7001 and auto-relisten after close
+        while sockets.tcp_can_recv(tcp_h) && sockets.tcp_can_send(tcp_h) {
+            let n: u64 = sockets.tcp_recv(tcp_h, mut tcp_buf) ?? 0
+            if n == 0 { break }
+            let sent: u64 = sockets.tcp_send(tcp_h, tcp_buf[0..n]) ?? 0
+            if sent == 0 { break }
+        }
+        if sockets.tcp_state(tcp_h) is .CloseWait && !sockets.tcp_can_recv(tcp_h) {
+            match try sockets.tcp_close(tcp_h) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        if sockets.tcp_state(tcp_h) is .Closed {
+            tcp_isn = tcp_isn.wrapping_add(64_000u32)
+            let relisten: Option<()> = try sockets.tcp_listen(tcp_h, 7001, tcp_isn)
+            if relisten is .None { () }
         }
 
         let _ = iface.poll(TapIo.now_ms(), mut drv, mut sockets)

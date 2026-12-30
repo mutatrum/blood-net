@@ -75,4 +75,24 @@ for msg in [b"hello-linux-tap!", b"blood-net-phase2-udp-echo", b"X" * 512]:
 s.close()
 PY
 
+echo "=== 4. Linux kernel TCP echo -> blood-net (10.77.0.2:7001, multi-segment) ==="
+python3 - <<'PY'
+import socket
+s = socket.create_connection(("10.77.0.2", 7001), timeout=3.0)
+s.settimeout(3.0)
+payload = bytes((i * 13 + 5) % 251 for i in range(3200))
+s.sendall(payload)
+got = bytearray()
+while len(got) < len(payload):
+    chunk = s.recv(4096)
+    assert chunk, f"unexpected EOF at {len(got)}/{len(payload)}"
+    got.extend(chunk)
+assert bytes(got) == payload
+s.shutdown(socket.SHUT_WR)
+eof = s.recv(64)
+assert eof == b"", f"expected clean FIN EOF, got {eof!r}"
+s.close()
+print(f"  TCP echo verified: {len(got)} bytes across multiple MSS segments + clean FIN teardown")
+PY
+
 echo "ALL LINUX KERNEL TAP INTEROP TESTS PASSED!"

@@ -1,0 +1,230 @@
+/// RFC 793 TCP wire codec and wrapping 32-bit sequence arithmetic (`blood_net.wire`).
+namespace blood_net.wire
+
+pub const TCP_MIN_HEADER_LEN: u64 = 20
+pub const TCP_MAX_HEADER_LEN: u64 = 60
+pub const TCP_MSS_OPT_LEN: u64 = 4
+pub const TCP_DEFAULT_MSS: u16 = 1460
+pub const TCP_RFC_DEFAULT_MSS: u16 = 536
+pub const TCP_MIN_SAFE_MSS: u16 = 64
+
+pub const TCP_FLAG_FIN: u8 = 0x01
+pub const TCP_FLAG_SYN: u8 = 0x02
+pub const TCP_FLAG_RST: u8 = 0x04
+pub const TCP_FLAG_PSH: u8 = 0x08
+pub const TCP_FLAG_ACK: u8 = 0x10
+pub const TCP_FLAG_URG: u8 = 0x20
+
+pub const TCP_OPT_END: u8 = 0
+pub const TCP_OPT_NOP: u8 = 1
+pub const TCP_OPT_MSS: u8 = 2
+
+/// Wrapping 32-bit TCP sequence / acknowledgment number (RFC 793 / RFC 1982).
+@derive(Copy, Eq, Hash, Show)
+pub struct TcpSeq {
+    pub raw: u32
+}
+
+pub fn TcpSeq.new(raw: u32) -> TcpSeq {
+    TcpSeq { raw }
+}
+
+@overflow(wrap)
+pub fn TcpSeq.add(s: TcpSeq, n: u32) -> TcpSeq {
+    TcpSeq { raw: s.raw + n }
+}
+
+@overflow(wrap)
+pub fn TcpSeq.sub(s: TcpSeq, n: u32) -> TcpSeq {
+    TcpSeq { raw: s.raw - n }
+}
+
+/// Signed wrapping difference `a - b` in `[-2^31, 2^31 - 1]`.
+@overflow(wrap)
+pub fn TcpSeq.diff(a: TcpSeq, b: TcpSeq) -> i32 {
+    (a.raw - b.raw).to_i32()
+}
+
+pub fn TcpSeq.lt(a: TcpSeq, b: TcpSeq) -> bool {
+    a.diff(b) < 0
+}
+
+pub fn TcpSeq.le(a: TcpSeq, b: TcpSeq) -> bool {
+    a.diff(b) <= 0
+}
+
+pub fn TcpSeq.gt(a: TcpSeq, b: TcpSeq) -> bool {
+    a.diff(b) > 0
+}
+
+pub fn TcpSeq.ge(a: TcpSeq, b: TcpSeq) -> bool {
+    a.diff(b) >= 0
+}
+
+/// True iff `lo <= x <= hi` in modular 32-bit sequence space.
+pub fn TcpSeq.between_inclusive(lo: TcpSeq, x: TcpSeq, hi: TcpSeq) -> bool {
+    x.ge(lo) && x.le(hi)
+}
+
+/// Parsed or to-be-emitted TCP segment header (compact <= 40 bytes).
+@derive(Copy, Eq, Show)
+pub struct TcpHeader {
+    pub src_port: u16
+    pub dst_port: u16
+    pub seq: TcpSeq
+    pub ack: TcpSeq
+    pub header_len: u8
+    pub flags: u8
+    pub window: u16
+    pub checksum: u16
+    pub mss: Option<u16>
+}
+
+pub fn TcpHeader.has_flag(h: TcpHeader, flag: u8) -> bool {
+    (h.flags & flag) != 0
+}
+
+pub fn TcpHeader.header_len_u64(h: TcpHeader) -> u64 {
+    h.header_len.to_u64()
+}
+
+/// Wire length of the TCP header emitted for `h` (20 bytes, or 24 bytes when `h.mss` is `.Some`).
+pub fn TcpHeader.emit_len(h: TcpHeader) -> u64 {
+    if h.mss is .Some(_) { TCP_MIN_HEADER_LEN + TCP_MSS_OPT_LEN } else { TCP_MIN_HEADER_LEN }
+}
+
+/// Sequence space consumed by a segment with header `h` and `payload_len` payload bytes.
+pub fn tcp_segment_seq_len(h: TcpHeader, payload_len: u64) -> u32 {
+    let n: u32 = payload_len.to_u32()
+    let syn_n: u32 = if h.has_flag(TCP_FLAG_SYN) { 1 } else { 0 }
+    let fin_n: u32 = if h.has_flag(TCP_FLAG_FIN) { 1 } else { 0 }
+    n + syn_n + fin_n
+}
+
+/// Clamps effective MSS to `[TCP_MIN_SAFE_MSS, local_mss]` from an optional peer MSS and local interface MTU.
+pub fn clamp_tcp_mss(peer_mss: Option<u16>, iface_mtu: u64) -> u16 {
+    let local_cap: u64 = if iface_mtu > IPV4_MIN_HEADER_LEN + TCP_MIN_HEADER_LEN {
+        iface_mtu - IPV4_MIN_HEADER_LEN - TCP_MIN_HEADER_LEN
+    } else {
+        TCP_MIN_SAFE_MSS.to_u64()
+    }
+    let local_clamped: u16 = if local_cap > TCP_DEFAULT_MSS.to_u64() {
+        TCP_DEFAULT_MSS
+    } else if local_cap < TCP_MIN_SAFE_MSS.to_u64() {
+        TCP_MIN_SAFE_MSS
+    } else {
+        local_cap.to_u16()
+    }
+    let peer: u16 = peer_mss ?? TCP_RFC_DEFAULT_MSS
+    let chosen: u16 = if peer < local_clamped { peer } else { local_clamped }
+    if chosen < TCP_MIN_SAFE_MSS { TCP_MIN_SAFE_MSS } else { chosen }
+}
+
+/// Parses and checksum-verifies a TCP segment from `buf`.
+/// The segment payload slice is `buf[hdr.header_len_u64()..buf.len()]`.
+pub fn parse_tcp(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, buf: [u8]) -> TcpHeader fails { WireError } {
+    if buf.len() < TCP_MIN_HEADER_LEN { fail .Truncated }
+    let data_offset_words: u8 = buf[12] >> 4
+    if data_offset_words < 5 { fail .BadHeaderLen }
+    let hdr_len: u64 = data_offset_words.to_u64() * 4
+    if hdr_len > buf.len() || hdr_len > TCP_MAX_HEADER_LEN { fail .Truncated }
+
+    if transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, buf) != 0 {
+        fail .BadChecksum
+    }
+
+    let src_port: u16 = std.bytes.load_u16_be(buf, 0)
+    let dst_port: u16 = std.bytes.load_u16_be(buf, 2)
+    let seq = TcpSeq.new(std.bytes.load_u32_be(buf, 4))
+    let ack = TcpSeq.new(std.bytes.load_u32_be(buf, 8))
+    let flags: u8 = buf[13] & 0x3F
+    let window: u16 = std.bytes.load_u16_be(buf, 14)
+    let checksum: u16 = std.bytes.load_u16_be(buf, 16)
+
+    // Walk TCP options safely: handle EOL (0), NOP (1), MSS (2), and skip unknown TLV options
+    let mss: Option<u16> = .None
+    let pos: u64 = TCP_MIN_HEADER_LEN
+    while pos < hdr_len {
+        let kind: u8 = buf[pos]
+        if kind == TCP_OPT_END {
+            break
+        }
+        if kind == TCP_OPT_NOP {
+            pos += 1
+            continue
+        }
+        if pos + 1 >= hdr_len { fail .Truncated }
+        let opt_len: u64 = buf[pos + 1].to_u64()
+        if opt_len < 2 || opt_len > hdr_len - pos { fail .InvalidPayload }
+        if kind == TCP_OPT_MSS {
+            if opt_len != TCP_MSS_OPT_LEN { fail .InvalidPayload }
+            mss = .Some(std.bytes.load_u16_be(buf, pos + 2))
+        }
+        pos += opt_len
+    }
+
+    TcpHeader {
+        src_port,
+        dst_port,
+        seq,
+        ack,
+        header_len: hdr_len.to_u8(),
+        flags,
+        window,
+        checksum,
+        mss,
+    }
+}
+
+/// Finalizes a TCP header in place inside `dst[0..hdr.emit_len() + payload_len]` when the caller
+/// has already placed payload bytes at `dst[hdr.emit_len()..hdr.emit_len() + payload_len]`.
+pub fn emit_tcp_in_place(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    hdr: TcpHeader,
+    payload_len: u64,
+    mut dst: [u8]
+) -> u64 fails { WireError } {
+    let hdr_len: u64 = hdr.emit_len()
+    let total: u64 = hdr_len + payload_len
+    if total > 65515 { fail .BadLength }
+    if dst.len() < total { fail .BufferTooSmall }
+
+    std.bytes.store_u16_be_slice(mut dst, 0, hdr.src_port)
+    std.bytes.store_u16_be_slice(mut dst, 2, hdr.dst_port)
+    std.bytes.store_u32_be_slice(mut dst, 4, hdr.seq.raw)
+    std.bytes.store_u32_be_slice(mut dst, 8, hdr.ack.raw)
+    let data_offset_words: u8 = (hdr_len / 4).to_u8()
+    dst[12] = data_offset_words << 4
+    dst[13] = hdr.flags & 0x3F
+    std.bytes.store_u16_be_slice(mut dst, 14, hdr.window)
+    std.bytes.store_u16_be_slice(mut dst, 16, 0)
+    std.bytes.store_u16_be_slice(mut dst, 18, 0)
+
+    if hdr.mss is .Some(m) {
+        dst[20] = TCP_OPT_MSS
+        dst[21] = TCP_MSS_OPT_LEN.to_u8()
+        std.bytes.store_u16_be_slice(mut dst, 22, m)
+    }
+
+    let csum: u16 = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, dst[0..total])
+    std.bytes.store_u16_be_slice(mut dst, 16, csum)
+    total
+}
+
+/// Emits a TCP header and `payload` into `dst`, filling the IPv4 pseudo-header checksum.
+pub fn emit_tcp(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    hdr: TcpHeader,
+    payload: [u8],
+    mut dst: [u8]
+) -> u64 fails { WireError } {
+    let hdr_len: u64 = hdr.emit_len()
+    let total: u64 = hdr_len + payload.len()
+    if dst.len() < total { fail .BufferTooSmall }
+    if payload.len() > 0 {
+        let _ = std.slice.copy_bytes(mut dst[hdr_len..total], payload)
+    }
+    emit_tcp_in_place(src_ip, dst_ip, hdr, payload.len(), mut dst)?
+}

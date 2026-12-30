@@ -347,8 +347,43 @@ priv fn selftest_dns() -> bool {
     resp.answer_count == 1 && resp.answers[0].addr == blood_net.wire.Ipv4Addr.new(10, 0, 0, 99)
 }
 
-/// On-chip self-test exercising checksum, ARP, UDP loopback, SLIP, DHCPv4 DORA, and DNS.
-/// Returns bitmask `0x3F` (63) when all 6 checks pass.
+@inline(never)
+priv fn selftest_tcp() -> bool {
+    let ip = blood_net.wire.Ipv4Addr.new(10, 0, 0, 2)
+    let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(ip, 24) else { return false }
+    let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cidr, .None))
+    let drv = blood_net.driver.LoopbackDriver.ip(256)
+    let socks = blood_net.socket.SocketSet.new(2)
+    let .Ok(cli_h) = try socks.add_tcp(blood_net.socket.TcpSocket.new(512, 512)) else { return false }
+    let .Ok(srv_h) = try socks.add_tcp(blood_net.socket.TcpSocket.new(512, 512)) else { return false }
+    let l_opt: Option<()> = try socks.tcp_listen(srv_h, 7001, 0x1000)
+    if l_opt is .None { return false }
+    let c_opt: Option<()> = try socks.tcp_connect(cli_h, 41000, blood_net.wire.IpEndpoint.new(ip, 7001), 0x2000)
+    if c_opt is .None { return false }
+
+    let t: u64 = 10
+    for _ in 0u64..8 {
+        let _ = iface.poll(t, mut drv, mut socks)
+        t += 10
+    }
+    if !(socks.tcp_state(cli_h) is .Established && socks.tcp_state(srv_h) is .Established) { return false }
+
+    let sent: u64 = socks.tcp_send(cli_h, b"tcp-esp32s3-ok") ?? 0
+    if sent != 14 { return false }
+    let rx: [u8; 32] = [0; 32]
+    let got: u64 = 0
+    for _ in 0u64..8 {
+        let _ = iface.poll(t, mut drv, mut socks)
+        if socks.tcp_can_recv(srv_h) {
+            got += socks.tcp_recv(srv_h, mut rx[got..32]) ?? 0
+        }
+        t += 10
+    }
+    got == 14 && rx[0] == 't' && rx[13] == 'k'
+}
+
+/// On-chip self-test exercising checksum, ARP, UDP loopback, SLIP, DHCPv4, DNS, and TCP.
+/// Returns bitmask `0x7F` (127) when all 7 checks pass.
 @export("blood_net_selftest")
 pub fn blood_net_selftest() -> u32 {
     let mask: u32 = 0
@@ -358,6 +393,7 @@ pub fn blood_net_selftest() -> u32 {
     if selftest_slip_loopback() { mask |= 8 }
     if selftest_dhcp() { mask |= 16 }
     if selftest_dns() { mask |= 32 }
+    if selftest_tcp() { mask |= 64 }
     mask
 }
 
@@ -376,11 +412,16 @@ pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
     let .Ok(cidr) = try blood_net.wire.Ipv4Cidr.new(local_ip, 24) else { return 1 }
     let iface = blood_net.iface.Interface.new(blood_net.iface.InterfaceConfig.ip(cidr, .None))
     let drv = UsbSlipDriver.new()
-    let sockets = blood_net.socket.SocketSet.new(3)
+    let sockets = blood_net.socket.SocketSet.new(4)
     let .Ok(echo_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(1536, 4, 1536, 4)) else { return 2 }
     let .Ok(_) = try sockets.udp_bind(echo_h, 7000) else { return 3 }
     let .Ok(dns_h) = try sockets.add_udp(blood_net.socket.UdpSocket.new(512, 2, 512, 2)) else { return 4 }
     let .Ok(_) = try sockets.udp_bind(dns_h, 53001) else { return 5 }
+    let .Ok(tcp_h) = try sockets.add_tcp(blood_net.socket.TcpSocket.new(2048, 2048)) else { return 6 }
+    let .Ok(_) = try sockets.tcp_set_time_wait_ms(tcp_h, 500) else { return 7 }
+    let tcp_isn: u32 = 0x5300_0000u32
+    let tcp_listen_opt: Option<()> = try sockets.tcp_listen(tcp_h, 7001, tcp_isn)
+    if tcp_listen_opt is .None { return 8 }
     let dns = blood_net.socket.DnsClient.new(0x4100)
 
     let pending_dns: Option<blood_net.socket.DnsQueryHandle> = .None
@@ -389,6 +430,7 @@ pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
     let rx_chunk: [u8; 256] = [0; 256]
     let tx_chunk: [u8; 256] = [0; 256]
     let echo_buf: [u8; 1472] = [0; 1472]
+    let tcp_buf: [u8; 512] = [0; 512]
 
     while true {
         let got: u64 = EspSlipIo.read_bytes(mut rx_chunk)
@@ -461,7 +503,26 @@ pub fn blood_net_slip_run() -> u32 needs { EspSlipIo } {
             }
         }
 
-        // Flush any queued DNS query or UDP reply immediately
+        // Echo TCP byte stream on port 7001 and auto-relisten after close
+        while sockets.tcp_can_recv(tcp_h) && sockets.tcp_can_send(tcp_h) {
+            let n: u64 = sockets.tcp_recv(tcp_h, mut tcp_buf) ?? 0
+            if n == 0 { break }
+            let sent: u64 = sockets.tcp_send(tcp_h, tcp_buf[0..n]) ?? 0
+            if sent == 0 { break }
+        }
+        if sockets.tcp_state(tcp_h) is .CloseWait && !sockets.tcp_can_recv(tcp_h) {
+            match try sockets.tcp_close(tcp_h) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        if sockets.tcp_state(tcp_h) is .Closed {
+            tcp_isn = tcp_isn.wrapping_add(64_000u32)
+            let relisten: Option<()> = try sockets.tcp_listen(tcp_h, 7001, tcp_isn)
+            if relisten is .None { () }
+        }
+
+        // Flush any queued DNS query, UDP reply, or TCP segment immediately
         let _ = iface.poll(EspSlipIo.now_ms(), mut drv, mut sockets)
 
         // Write all SLIP-encoded TX bytes out over USB-Serial-JTAG

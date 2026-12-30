@@ -36,9 +36,9 @@ void app_main(void) {
     uint32_t mask = blood_net_selftest();
     int64_t t1 = esp_timer_get_time();
 
-    printf("\nBLOOD_NET_ESP32S3_SELFTEST mask=0x%02" PRIx32 " (expect 0x3f) elapsed_us=%" PRId64 "\n",
+    printf("\nBLOOD_NET_ESP32S3_SELFTEST mask=0x%02" PRIx32 " (expect 0x7f) elapsed_us=%" PRId64 "\n",
            mask, t1 - t0);
-    printf("BLOOD_NET_ESP32S3_SLIP_READY ip=10.0.0.2/24 udp_echo_port=7000\n");
+    printf("BLOOD_NET_ESP32S3_SLIP_READY ip=10.0.0.2/24 udp_echo=7000 tcp_echo=7001\n");
     fflush(stdout);
     vTaskDelay(pdMS_TO_TICKS(100));
 

@@ -65,6 +65,39 @@ def build_udp(src_ip: bytes, dst_ip: bytes, src_port: int, dst_port: int, payloa
     return struct.pack("!HHHH", src_port, dst_port, length, csum) + payload
 
 
+def build_tcp(
+    src_ip: bytes,
+    dst_ip: bytes,
+    src_port: int,
+    dst_port: int,
+    seq: int,
+    ack: int,
+    flags: int,
+    window: int = 4096,
+    options: bytes = b"",
+    payload: bytes = b"",
+) -> bytes:
+    hdr_len = 20 + len(options)
+    data_off = (hdr_len // 4) << 4
+    tcp_no_csum = struct.pack("!HHIIBBHHH", src_port, dst_port, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, data_off, flags, window, 0, 0) + options + payload
+    pseudo = struct.pack("!4s4sBBH", src_ip, dst_ip, 0, 6, len(tcp_no_csum))
+    csum = internet_checksum(pseudo + tcp_no_csum)
+    return struct.pack("!HHIIBBHHH", src_port, dst_port, seq & 0xFFFFFFFF, ack & 0xFFFFFFFF, data_off, flags, window, csum, 0) + options + payload
+
+
+def parse_tcp_ipv4(pkt: bytes):
+    ver_ihl, _, total_len, _, _, _, proto, _, src, dst = struct.unpack("!BBHHHBBH4s4s", pkt[:20])
+    ihl = (ver_ihl & 0x0F) * 4
+    assert internet_checksum(pkt[:ihl]) == 0, "Bad IPv4 checksum"
+    assert src == ESP_IP and dst == HOST_IP and proto == 6
+    seg = pkt[ihl:total_len]
+    pseudo = struct.pack("!4s4sBBH", src, dst, 0, 6, len(seg))
+    assert internet_checksum(pseudo + seg) == 0, "Bad TCP checksum"
+    sport, dport, seq, ack, data_off, flags, win, _, _ = struct.unpack("!HHIIBBHHH", seg[:20])
+    hdr_len = (data_off >> 4) * 4
+    return sport, dport, seq, ack, flags, win, seg[hdr_len:]
+
+
 def open_raw_serial(path: str) -> int:
     fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
     attrs = termios.tcgetattr(fd)
@@ -96,7 +129,9 @@ def read_slip_frame(fd: int, timeout_s: float = 2.0) -> bytes:
         for b in chunk:
             if b == SLIP_END:
                 if len(buf) >= 20 and (buf[0] >> 4) == 4 and (buf[0] & 0x0F) >= 5:
-                    return bytes(buf)
+                    ihl = (buf[0] & 0x0F) * 4
+                    if len(buf) >= ihl and internet_checksum(bytes(buf[:ihl])) == 0:
+                        return bytes(buf)
                 buf.clear()
                 escaped = False
             elif escaped:
@@ -240,7 +275,63 @@ def main() -> int:
         ip_str = ".".join(str(b) for b in f_payload[3:7])
         print(f"  ESP32-S3 resolved blood-lang.org -> {ip_str} (end-to-end rtt={rtt_ms:.2f} ms)")
 
-        print("\nALL LIVE ESP32-S3 HARDWARE SLIP PING + UDP ECHO + DNS TESTS PASSED!")
+        # 4. Live TCP 3-way handshake + multi-segment echo + 4-way FIN teardown on port 7001
+        print("\n=== Live TCP Echo 10.0.0.2:7001 (ESP32-S3 via SLIP) ===")
+        cport = 51000
+        cseq = 0x11223344
+        # Linux-style SYN options: MSS=256 + SACK Permitted + NOP + NOP
+        syn_opts = struct.pack("!BBHBBBB", 2, 4, 256, 4, 2, 1, 1)
+        t0 = time.monotonic()
+        syn = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, 0, 0x02, options=syn_opts)
+        os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, syn, ident=300)))
+        sport, dport, sseq, sack, sflags, swin, _ = parse_tcp_ipv4(read_slip_frame(fd, timeout_s=2.0))
+        assert sport == 7001 and dport == cport and sflags == 0x12 and sack == cseq + 1
+        cseq += 1
+        s_next = sseq + 1
+        # Complete 3-way handshake with ACK
+        ack_hs = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x10)
+        os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, ack_hs, ident=301)))
+
+        # Send 400-byte payload (> negotiated MSS=256) and receive multi-segment echo!
+        tcp_msg = b"ESP32-S3-TCP-STREAM:" + bytes((i * 11 + 3) % 251 for i in range(380))
+        for off in range(0, len(tcp_msg), 200):
+            chunk = tcp_msg[off:off + 200]
+            seg = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x18, payload=chunk)
+            cseq += len(chunk)
+            os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, seg, ident=302 + off)))
+
+        echoed = bytearray()
+        segs_rx = 0
+        deadline = time.monotonic() + 3.0
+        while len(echoed) < len(tcp_msg) and time.monotonic() < deadline:
+            sp, dp, rq, ra, rf, _, rdata = parse_tcp_ipv4(read_slip_frame(fd, timeout_s=2.0))
+            assert sp == 7001 and dp == cport
+            if rdata:
+                assert rq == s_next, f"expected seq {s_next}, got {rq}"
+                echoed.extend(rdata)
+                s_next += len(rdata)
+                segs_rx += 1
+                ack_d = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x10)
+                os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, ack_d, ident=350 + segs_rx)))
+        assert bytes(echoed) == tcp_msg, f"TCP echo mismatch ({len(echoed)}/{len(tcp_msg)})"
+
+        # Graceful FIN teardown
+        fin_seg = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x11)
+        cseq += 1
+        os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, fin_seg, ident=400)))
+        got_fin = False
+        while not got_fin:
+            sp, dp, rq, ra, rf, _, _ = parse_tcp_ipv4(read_slip_frame(fd, timeout_s=2.0))
+            assert sp == 7001 and dp == cport
+            if rf & 0x01:
+                s_next = rq + 1
+                got_fin = True
+                fin_ack = build_tcp(HOST_IP, ESP_IP, cport, 7001, cseq, s_next, 0x10)
+                os.write(fd, slip_encode(build_ipv4(6, HOST_IP, ESP_IP, fin_ack, ident=401)))
+        rtt_ms = (time.monotonic() - t0) * 1000.0
+        print(f"  TCP echo verified: {len(echoed)} bytes across {segs_rx} segment(s) + clean FIN teardown ({rtt_ms:.2f} ms)")
+
+        print("\nALL LIVE ESP32-S3 HARDWARE SLIP PING + UDP ECHO + DNS + TCP TESTS PASSED!")
         return 0
     finally:
         os.close(fd)

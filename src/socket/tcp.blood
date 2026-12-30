@@ -1,0 +1,780 @@
+/// Full 11-state RFC 793 / `smoltcp` zero-allocation TCP socket (`blood_net.socket`).
+namespace blood_net.socket
+
+pub const TCP_INIT_RTO_MS: u64 = 200
+pub const TCP_MAX_RTO_MS: u64 = 10_000
+pub const TCP_MAX_RETRIES: u8 = 8
+pub const TCP_DEFAULT_TIME_WAIT_MS: u64 = 10_000
+
+/// All 11 RFC 793 TCP connection states.
+@derive(Copy, Eq, Show)
+pub enum TcpState {
+    Closed
+    Listen
+    SynSent
+    SynReceived
+    Established
+    FinWait1
+    FinWait2
+    CloseWait
+    Closing
+    LastAck
+    TimeWait
+}
+
+/// Errors returned by TCP socket application operations.
+@derive(Copy, Eq, Show)
+pub enum TcpError {
+    InvalidState
+    InvalidPort
+    NotConnected
+    Reset
+}
+
+/// Planned outbound TCP segment emitted directly into `driver.tx_consume`.
+@derive(Copy, Eq)
+pub struct TcpTxPlan {
+    pub remote: blood_net.wire.IpEndpoint
+    pub header: blood_net.wire.TcpHeader
+    pub tx_offset: u64
+    pub payload_len: u64
+    pub is_syn: bool
+    pub is_fin: bool
+    pub is_rst: bool
+}
+
+/// Result of feeding an inbound TCP segment to a `TcpSocket`.
+@derive(Copy, Eq)
+pub enum TcpRxAction {
+    None
+    Changed
+    SendRst(blood_net.wire.TcpHeader)
+}
+
+/// Builds a stateless RFC 793 RST (or RST|ACK) response to an unexpected segment.
+/// Never responds to an incoming RST segment.
+pub fn build_stateless_tcp_rst(
+    hdr: blood_net.wire.TcpHeader,
+    payload_len: u64
+) -> Option<blood_net.wire.TcpHeader> {
+    if hdr.has_flag(blood_net.wire.TCP_FLAG_RST) {
+        return .None
+    }
+    if hdr.has_flag(blood_net.wire.TCP_FLAG_ACK) {
+        return .Some(blood_net.wire.TcpHeader {
+            src_port: hdr.dst_port,
+            dst_port: hdr.src_port,
+            seq: hdr.ack,
+            ack: blood_net.wire.TcpSeq.new(0),
+            header_len: blood_net.wire.TCP_MIN_HEADER_LEN.to_u8(),
+            flags: blood_net.wire.TCP_FLAG_RST,
+            window: 0,
+            checksum: 0,
+            mss: .None,
+        })
+    }
+    let seg_len: u32 = blood_net.wire.tcp_segment_seq_len(hdr, payload_len)
+    .Some(blood_net.wire.TcpHeader {
+        src_port: hdr.dst_port,
+        dst_port: hdr.src_port,
+        seq: blood_net.wire.TcpSeq.new(0),
+        ack: hdr.seq.add(seg_len),
+        header_len: blood_net.wire.TCP_MIN_HEADER_LEN.to_u8(),
+        flags: blood_net.wire.TCP_FLAG_RST | blood_net.wire.TCP_FLAG_ACK,
+        window: 0,
+        checksum: 0,
+        mss: .None,
+    })
+}
+
+/// Fixed-ring zero-allocation TCP socket.
+pub struct TcpSocket {
+    priv state: TcpState
+    priv local_port: u16
+    priv local_addr: Option<blood_net.wire.Ipv4Addr>
+    priv remote: Option<blood_net.wire.IpEndpoint>
+    priv rx: ByteRing
+    priv tx: ByteRing
+    priv iss: blood_net.wire.TcpSeq
+    priv snd_una: blood_net.wire.TcpSeq
+    priv snd_nxt: blood_net.wire.TcpSeq
+    priv snd_wnd: u16
+    priv rcv_nxt: blood_net.wire.TcpSeq
+    priv peer_mss: Option<u16>
+    priv effective_mss: u16
+    priv fin_queued: bool
+    priv fin_sent: bool
+    priv fin_seq: blood_net.wire.TcpSeq
+    priv ack_pending: bool
+    priv rst_pending: bool
+    priv reset_by_peer: bool
+    priv rto_active: bool
+    priv rto_ms: u64
+    priv rto_deadline_ms: u64
+    priv rto_retries: u8
+    priv time_wait_ms: u64
+    priv time_wait_deadline_ms: u64
+}
+
+/// Creates a `Closed` TCP socket with caller-specified RX and TX byte capacities.
+pub fn TcpSocket.new(rx_cap: u64, tx_cap: u64) -> TcpSocket {
+    TcpSocket.from_rings(ByteRing.new(rx_cap), ByteRing.new(tx_cap))
+}
+
+/// Creates a `Closed` TCP socket from caller-owned `ByteRing` storage.
+pub fn TcpSocket.from_rings(move rx: ByteRing, move tx: ByteRing) -> TcpSocket {
+    let z = blood_net.wire.TcpSeq.new(0)
+    TcpSocket {
+        state: .Closed,
+        local_port: 0,
+        local_addr: .None,
+        remote: .None,
+        rx,
+        tx,
+        iss: z,
+        snd_una: z,
+        snd_nxt: z,
+        snd_wnd: 0,
+        rcv_nxt: z,
+        peer_mss: .None,
+        effective_mss: blood_net.wire.TCP_RFC_DEFAULT_MSS,
+        fin_queued: false,
+        fin_sent: false,
+        fin_seq: z,
+        ack_pending: false,
+        rst_pending: false,
+        reset_by_peer: false,
+        rto_active: false,
+        rto_ms: TCP_INIT_RTO_MS,
+        rto_deadline_ms: 0,
+        rto_retries: 0,
+        time_wait_ms: TCP_DEFAULT_TIME_WAIT_MS,
+        time_wait_deadline_ms: 0,
+    }
+}
+
+pub fn TcpSocket.state(s: TcpSocket) -> TcpState { s.state }
+pub fn TcpSocket.local_port(s: TcpSocket) -> u16 { s.local_port }
+pub fn TcpSocket.remote_endpoint(s: TcpSocket) -> Option<blood_net.wire.IpEndpoint> { s.remote }
+
+pub fn TcpSocket.set_time_wait_ms(mut s: TcpSocket, ms: u64) {
+    s.time_wait_ms = ms
+}
+
+pub fn TcpSocket.is_active(s: TcpSocket) -> bool {
+    !(s.state is .Closed | .TimeWait)
+}
+
+pub fn TcpSocket.may_send(s: TcpSocket) -> bool {
+    s.state is .Established | .CloseWait
+}
+
+pub fn TcpSocket.may_recv(s: TcpSocket) -> bool {
+    s.state is .Established | .FinWait1 | .FinWait2 | .CloseWait
+}
+
+pub fn TcpSocket.can_send(s: TcpSocket) -> bool {
+    s.may_send() && s.tx.free_space() > 0
+}
+
+pub fn TcpSocket.can_recv(s: TcpSocket) -> bool {
+    !s.rx.is_empty()
+}
+
+priv fn advertise_window(s: TcpSocket) -> u16 {
+    let free: u64 = s.rx.free_space()
+    if free > 65535 { 65535 } else { free.to_u16() }
+}
+
+priv fn reset_connection_state(mut s: TcpSocket) {
+    s.rx.clear()
+    s.tx.clear()
+    s.fin_queued = false
+    s.fin_sent = false
+    s.ack_pending = false
+    s.rto_active = false
+    s.rto_ms = TCP_INIT_RTO_MS
+    s.rto_deadline_ms = 0
+    s.rto_retries = 0
+    s.time_wait_deadline_ms = 0
+    s.peer_mss = .None
+    s.effective_mss = blood_net.wire.TCP_RFC_DEFAULT_MSS
+}
+
+/// Places a `Closed` socket into passive `Listen` state on `port` with caller-supplied ISN seed.
+pub fn TcpSocket.listen(mut s: TcpSocket, port: u16, initial_seq: u32) fails { TcpError } {
+    if port == 0 { fail .InvalidPort }
+    if !(s.state is .Closed) { fail .InvalidState }
+    reset_connection_state(mut s)
+    s.local_port = port
+    s.local_addr = .None
+    s.remote = .None
+    s.iss = blood_net.wire.TcpSeq.new(initial_seq)
+    s.snd_una = s.iss
+    s.snd_nxt = s.iss
+    s.rst_pending = false
+    s.reset_by_peer = false
+    s.state = .Listen
+}
+
+/// Initiates an active TCP connection from `local_port` to `remote` using `initial_seq`.
+pub fn TcpSocket.connect(
+    mut s: TcpSocket,
+    local_port: u16,
+    remote: blood_net.wire.IpEndpoint,
+    initial_seq: u32
+) fails { TcpError } {
+    if local_port == 0 || remote.port == 0 { fail .InvalidPort }
+    if !(s.state is .Closed) { fail .InvalidState }
+    reset_connection_state(mut s)
+    s.local_port = local_port
+    s.local_addr = .None
+    s.remote = .Some(remote)
+    s.iss = blood_net.wire.TcpSeq.new(initial_seq)
+    s.snd_una = s.iss
+    s.snd_nxt = s.iss
+    s.rst_pending = false
+    s.reset_by_peer = false
+    s.state = .SynSent
+}
+
+/// Enqueues bytes into the TX stream buffer. Returns number of bytes accepted.
+pub fn TcpSocket.send(mut s: TcpSocket, data: [u8]) -> u64 fails { TcpError } {
+    if s.reset_by_peer { fail .Reset }
+    if !s.may_send() { fail .InvalidState }
+    s.tx.enqueue(data)
+}
+
+/// Reads available in-order bytes from the RX stream buffer into `dst`.
+/// Returns `0` when no bytes are currently buffered (check `may_recv()` to distinguish EOF).
+pub fn TcpSocket.recv(mut s: TcpSocket, mut dst: [u8]) -> u64 fails { TcpError } {
+    if !s.rx.is_empty() {
+        return s.rx.dequeue(mut dst)
+    }
+    if s.reset_by_peer { fail .Reset }
+    if s.state is .Closed | .Listen | .SynSent | .SynReceived {
+        fail .NotConnected
+    }
+    0
+}
+
+/// Initiates graceful FIN teardown. Any queued TX bytes are transmitted before FIN.
+pub fn TcpSocket.close(mut s: TcpSocket) {
+    match s.state {
+        .Listen | .SynSent => {
+            reset_connection_state(mut s)
+            s.state = .Closed
+            s.remote = .None
+        }
+        .SynReceived | .Established => {
+            s.fin_queued = true
+            s.state = .FinWait1
+        }
+        .CloseWait => {
+            s.fin_queued = true
+            s.state = .LastAck
+        }
+        _ => ()
+    }
+}
+
+/// Aborts the connection immediately, scheduling an outbound RST if connected.
+pub fn TcpSocket.abort(mut s: TcpSocket) {
+    let should_rst: bool = s.state is .SynReceived | .Established | .FinWait1 | .FinWait2 | .CloseWait
+    reset_connection_state(mut s)
+    s.state = .Closed
+    if should_rst && s.remote is .Some(_) {
+        s.rst_pending = true
+    } else {
+        s.remote = .None
+    }
+}
+
+/// True iff this active (non-Listen, non-Closed) socket matches the 4-tuple.
+pub fn TcpSocket.matches_active(
+    s: TcpSocket,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    dst_port: u16,
+    remote: blood_net.wire.IpEndpoint
+) -> bool {
+    if s.state is .Closed | .Listen { return false }
+    if s.local_port != dst_port { return false }
+    if s.local_addr is .Some(lip) {
+        if lip != dst_ip { return false }
+    }
+    s.remote == .Some(remote)
+}
+
+/// True iff this socket is in `Listen` state matching `(dst_ip, dst_port)`.
+pub fn TcpSocket.matches_listen(
+    s: TcpSocket,
+    dst_ip: blood_net.wire.Ipv4Addr,
+    dst_port: u16
+) -> bool {
+    if !(s.state is .Listen) || s.local_port != dst_port { return false }
+    if s.local_addr is .Some(lip) {
+        return lip == dst_ip
+    }
+    true
+}
+
+priv fn seq_in_rcv_window(s: TcpSocket, seq: blood_net.wire.TcpSeq) -> bool {
+    let wnd: u32 = advertise_window(s).to_u32()
+    let span: u32 = if wnd == 0 { 1 } else { wnd }
+    seq.ge(s.rcv_nxt) && seq.lt(s.rcv_nxt.add(span))
+}
+
+priv fn arm_or_clear_rto(mut s: TcpSocket, now_ms: u64) {
+    if s.snd_una.lt(s.snd_nxt) {
+        s.rto_active = true
+        s.rto_deadline_ms = now_ms + s.rto_ms
+    } else {
+        s.rto_active = false
+        s.rto_deadline_ms = 0
+    }
+}
+
+/// Processes a valid incoming TCP segment for this socket at `now_ms`.
+pub fn TcpSocket.process_rx(
+    mut s: TcpSocket,
+    remote: blood_net.wire.IpEndpoint,
+    hdr: blood_net.wire.TcpHeader,
+    payload: [u8],
+    iface_mtu: u64,
+    now_ms: u64
+) -> TcpRxAction {
+    // 1. Passive Listen
+    if s.state is .Listen {
+        if hdr.has_flag(blood_net.wire.TCP_FLAG_RST) {
+            return .None
+        }
+        if hdr.has_flag(blood_net.wire.TCP_FLAG_ACK) {
+            match build_stateless_tcp_rst(hdr, payload.len()) {
+                .Some(rst) => return .SendRst(rst)
+                .None => return .None
+            }
+        }
+        if hdr.has_flag(blood_net.wire.TCP_FLAG_SYN) {
+            s.remote = .Some(remote)
+            s.rcv_nxt = hdr.seq.add(1)
+            s.snd_wnd = hdr.window
+            s.peer_mss = hdr.mss
+            s.effective_mss = blood_net.wire.clamp_tcp_mss(hdr.mss, iface_mtu)
+            s.snd_una = s.iss
+            s.snd_nxt = s.iss
+            s.rto_ms = TCP_INIT_RTO_MS
+            s.rto_retries = 0
+            s.rto_active = false
+            s.state = .SynReceived
+            return .Changed
+        }
+        return .None
+    }
+
+    // 2. Active SynSent
+    if s.state is .SynSent {
+        let ack_acceptable: bool = hdr.has_flag(blood_net.wire.TCP_FLAG_ACK) && hdr.ack == s.snd_nxt
+        if hdr.has_flag(blood_net.wire.TCP_FLAG_ACK) && !ack_acceptable {
+            if hdr.has_flag(blood_net.wire.TCP_FLAG_RST) {
+                return .None
+            }
+            match build_stateless_tcp_rst(hdr, payload.len()) {
+                .Some(rst) => return .SendRst(rst)
+                .None => return .None
+            }
+        }
+        if hdr.has_flag(blood_net.wire.TCP_FLAG_RST) {
+            if ack_acceptable {
+                reset_connection_state(mut s)
+                s.state = .Closed
+                s.reset_by_peer = true
+                return .Changed
+            }
+            return .None
+        }
+        if hdr.has_flag(blood_net.wire.TCP_FLAG_SYN) {
+            s.rcv_nxt = hdr.seq.add(1)
+            s.snd_wnd = hdr.window
+            s.peer_mss = hdr.mss
+            s.effective_mss = blood_net.wire.clamp_tcp_mss(hdr.mss, iface_mtu)
+            if ack_acceptable {
+                s.snd_una = hdr.ack
+                s.rto_active = false
+                s.rto_ms = TCP_INIT_RTO_MS
+                s.rto_retries = 0
+                s.state = .Established
+                s.ack_pending = true
+                return .Changed
+            }
+            // Simultaneous open: SYN without ACK -> SynReceived
+            s.snd_nxt = s.snd_una
+            s.state = .SynReceived
+            return .Changed
+        }
+        return .None
+    }
+
+    // 3. Synchronized states (SynReceived, Established, FinWait1/2, CloseWait, Closing, LastAck, TimeWait)
+    if hdr.has_flag(blood_net.wire.TCP_FLAG_RST) {
+        if seq_in_rcv_window(s, hdr.seq) {
+            reset_connection_state(mut s)
+            s.state = .Closed
+            s.reset_by_peer = true
+            return .Changed
+        }
+        return .None
+    }
+
+    // Unexpected SYN in synchronized state: send challenge ACK
+    if hdr.has_flag(blood_net.wire.TCP_FLAG_SYN) {
+        s.ack_pending = true
+        return .Changed
+    }
+
+    if !hdr.has_flag(blood_net.wire.TCP_FLAG_ACK) {
+        return .None
+    }
+
+    let changed: bool = false
+
+    // 3a. Process ACK in SynReceived
+    if s.state is .SynReceived {
+        if hdr.ack == s.snd_nxt {
+            s.snd_una = hdr.ack
+            s.snd_wnd = hdr.window
+            s.rto_active = false
+            s.rto_ms = TCP_INIT_RTO_MS
+            s.rto_retries = 0
+            s.state = .Established
+            changed = true
+        } else {
+            match build_stateless_tcp_rst(hdr, payload.len()) {
+                .Some(rst) => return .SendRst(rst)
+                .None => return .None
+            }
+        }
+    } else {
+        // 3b. Process cumulative ACK in Established / teardown states
+        if hdr.ack.gt(s.snd_nxt) {
+            // ACK for unsent data -> reply with ACK for current rcv_nxt
+            s.ack_pending = true
+            return .Changed
+        }
+        s.snd_wnd = hdr.window
+        if hdr.ack.gt(s.snd_una) {
+            let delta: u64 = hdr.ack.diff(s.snd_una).to_u64()
+            let fin_acked: bool = s.fin_sent && hdr.ack == s.fin_seq.add(1)
+            if fin_acked {
+                s.tx.clear()
+                s.snd_una = hdr.ack
+                s.rto_active = false
+                s.rto_ms = TCP_INIT_RTO_MS
+                s.rto_retries = 0
+                changed = true
+                match s.state {
+                    .FinWait1 => s.state = .FinWait2
+                    .Closing => {
+                        s.state = .TimeWait
+                        s.time_wait_deadline_ms = now_ms + s.time_wait_ms
+                    }
+                    .LastAck => {
+                        reset_connection_state(mut s)
+                        s.state = .Closed
+                        return .Changed
+                    }
+                    _ => ()
+                }
+            } else {
+                let acked_bytes: u64 = if delta < s.tx.len() { delta } else { s.tx.len() }
+                let _ = s.tx.discard(acked_bytes)
+                s.snd_una = hdr.ack
+                // Reset RTO and backoff on any forward progress (including partial ACKs!)
+                s.rto_ms = TCP_INIT_RTO_MS
+                s.rto_retries = 0
+                arm_or_clear_rto(mut s, now_ms)
+                changed = true
+            }
+        }
+    }
+
+    // 3c. Process in-order payload bytes (drop OOO and reply with dup-ACK for rcv_nxt)
+    let plen: u64 = payload.len()
+    let segment_end_accepted: bool = false
+    if plen > 0 {
+        if s.state is .Established | .FinWait1 | .FinWait2 {
+            if hdr.seq.gt(s.rcv_nxt) {
+                // Out-of-order future segment -> drop payload and emit dup-ACK
+                s.ack_pending = true
+                return .Changed
+            }
+            let overlap: u64 = s.rcv_nxt.diff(hdr.seq).to_u64()
+            if overlap >= plen {
+                // Pure duplicate retransmission
+                s.ack_pending = true
+                segment_end_accepted = true
+            } else {
+                let accepted: u64 = s.rx.enqueue(payload[overlap..plen])
+                if accepted > 0 {
+                    s.rcv_nxt = s.rcv_nxt.add(accepted.to_u32())
+                    changed = true
+                }
+                s.ack_pending = true
+                segment_end_accepted = (overlap + accepted) == plen
+            }
+        } else {
+            s.ack_pending = true
+        }
+    } else {
+        // Zero-length segment: FIN is in-order iff hdr.seq == rcv_nxt
+        segment_end_accepted = hdr.seq == s.rcv_nxt
+        if hdr.seq.gt(s.rcv_nxt) {
+            s.ack_pending = true
+            return .Changed
+        }
+    }
+
+    // 3d. Process FIN (only when all preceding bytes in this segment reached rcv_nxt)
+    if hdr.has_flag(blood_net.wire.TCP_FLAG_FIN) && segment_end_accepted {
+        let fin_wire_seq = hdr.seq.add(plen.to_u32())
+        if fin_wire_seq == s.rcv_nxt {
+            match s.state {
+                .Established => {
+                    s.rcv_nxt = s.rcv_nxt.add(1)
+                    s.state = .CloseWait
+                    s.ack_pending = true
+                    changed = true
+                }
+                .FinWait1 => {
+                    s.rcv_nxt = s.rcv_nxt.add(1)
+                    s.state = .Closing
+                    s.ack_pending = true
+                    changed = true
+                }
+                .FinWait2 => {
+                    s.rcv_nxt = s.rcv_nxt.add(1)
+                    s.state = .TimeWait
+                    s.time_wait_deadline_ms = now_ms + s.time_wait_ms
+                    s.ack_pending = true
+                    changed = true
+                }
+                .TimeWait => {
+                    // Retransmitted FIN from peer in TimeWait -> re-ACK and refresh timer
+                    s.time_wait_deadline_ms = now_ms + s.time_wait_ms
+                    s.ack_pending = true
+                    changed = true
+                }
+                _ => ()
+            }
+        } else if fin_wire_seq.lt(s.rcv_nxt) {
+            // Duplicate FIN already accounted for
+            s.ack_pending = true
+        }
+    }
+
+    if changed || s.ack_pending { .Changed } else { .None }
+}
+
+/// Advances RTO retransmission and TIME_WAIT timers at `now_ms`. Returns true on any state change.
+pub fn TcpSocket.poll_timers(mut s: TcpSocket, now_ms: u64) -> bool {
+    if s.state is .TimeWait && now_ms >= s.time_wait_deadline_ms {
+        reset_connection_state(mut s)
+        s.state = .Closed
+        s.remote = .None
+        return true
+    }
+
+    if s.rto_active && now_ms >= s.rto_deadline_ms {
+        if s.rto_retries >= TCP_MAX_RETRIES {
+            let had_remote: bool = s.remote is .Some(_)
+            reset_connection_state(mut s)
+            s.state = .Closed
+            s.reset_by_peer = true
+            if had_remote {
+                s.rst_pending = true
+            }
+            return true
+        }
+        s.rto_retries += 1
+        let doubled: u64 = s.rto_ms * 2
+        s.rto_ms = if doubled > TCP_MAX_RTO_MS { TCP_MAX_RTO_MS } else { doubled }
+        // Rewind snd_nxt to snd_una so poll_tx retransmits oldest unacked SYN/data/FIN
+        s.snd_nxt = s.snd_una
+        s.fin_sent = false
+        s.rto_active = false
+        return true
+    }
+    false
+}
+
+/// Computes the next outbound TCP segment to transmit, without mutating sequence state yet.
+/// Call `commit_tx` once `driver.tx_consume` succeeds.
+pub fn TcpSocket.poll_tx(s: TcpSocket, iface_mtu: u64) -> Option<TcpTxPlan> {
+    let .Some(remote) = s.remote else { return .None }
+    let local_mss: u16 = blood_net.wire.clamp_tcp_mss(.Some(blood_net.wire.TCP_DEFAULT_MSS), iface_mtu)
+
+    // 1. Pending abort RST
+    if s.rst_pending {
+        return .Some(TcpTxPlan {
+            remote,
+            header: blood_net.wire.TcpHeader {
+                src_port: s.local_port,
+                dst_port: remote.port,
+                seq: s.snd_nxt,
+                ack: s.rcv_nxt,
+                header_len: blood_net.wire.TCP_MIN_HEADER_LEN.to_u8(),
+                flags: blood_net.wire.TCP_FLAG_RST | blood_net.wire.TCP_FLAG_ACK,
+                window: 0,
+                checksum: 0,
+                mss: .None,
+            },
+            tx_offset: 0,
+            payload_len: 0,
+            is_syn: false,
+            is_fin: false,
+            is_rst: true,
+        })
+    }
+
+    // 2. SYN in SynSent
+    if s.state is .SynSent {
+        if s.snd_nxt == s.snd_una {
+            return .Some(TcpTxPlan {
+                remote,
+                header: blood_net.wire.TcpHeader {
+                    src_port: s.local_port,
+                    dst_port: remote.port,
+                    seq: s.snd_una,
+                    ack: blood_net.wire.TcpSeq.new(0),
+                    header_len: (blood_net.wire.TCP_MIN_HEADER_LEN + blood_net.wire.TCP_MSS_OPT_LEN).to_u8(),
+                    flags: blood_net.wire.TCP_FLAG_SYN,
+                    window: advertise_window(s),
+                    checksum: 0,
+                    mss: .Some(local_mss),
+                },
+                tx_offset: 0,
+                payload_len: 0,
+                is_syn: true,
+                is_fin: false,
+                is_rst: false,
+            })
+        }
+        return .None
+    }
+
+    // 3. SYN|ACK in SynReceived
+    if s.state is .SynReceived {
+        if s.snd_nxt == s.snd_una {
+            return .Some(TcpTxPlan {
+                remote,
+                header: blood_net.wire.TcpHeader {
+                    src_port: s.local_port,
+                    dst_port: remote.port,
+                    seq: s.snd_una,
+                    ack: s.rcv_nxt,
+                    header_len: (blood_net.wire.TCP_MIN_HEADER_LEN + blood_net.wire.TCP_MSS_OPT_LEN).to_u8(),
+                    flags: blood_net.wire.TCP_FLAG_SYN | blood_net.wire.TCP_FLAG_ACK,
+                    window: advertise_window(s),
+                    checksum: 0,
+                    mss: .Some(local_mss),
+                },
+                tx_offset: 0,
+                payload_len: 0,
+                is_syn: true,
+                is_fin: false,
+                is_rst: false,
+            })
+        }
+        return .None
+    }
+
+    if s.state is .Closed | .Listen {
+        return .None
+    }
+
+    // 4. Data and/or FIN in Established / FinWait1 / CloseWait / LastAck / Closing
+    let eff_mss: u64 = blood_net.wire.clamp_tcp_mss(s.peer_mss, iface_mtu).to_u64()
+    let flight_i32: i32 = s.snd_nxt.diff(s.snd_una)
+    let flight: u64 = if flight_i32 > 0 { flight_i32.to_u64() } else { 0 }
+
+    let unsent_bytes: u64 = if !s.fin_sent && flight < s.tx.len() {
+        s.tx.len() - flight
+    } else {
+        0
+    }
+    let wnd_u64: u64 = s.snd_wnd.to_u64()
+    let wnd_avail: u64 = if wnd_u64 > flight { wnd_u64 - flight } else { 0 }
+
+    let send_len: u64 = if unsent_bytes < wnd_avail { unsent_bytes } else { wnd_avail }
+    if send_len > eff_mss {
+        send_len = eff_mss
+    }
+
+    // Emit FIN only once all buffered tx_ring bytes ahead of it are covered
+    let want_fin: bool = s.fin_queued
+        && !s.fin_sent
+        && (flight + send_len == s.tx.len())
+
+    if send_len > 0 || want_fin || s.ack_pending {
+        let flags: u8 = blood_net.wire.TCP_FLAG_ACK
+        if send_len > 0 {
+            flags |= blood_net.wire.TCP_FLAG_PSH
+        }
+        if want_fin {
+            flags |= blood_net.wire.TCP_FLAG_FIN
+        }
+        return .Some(TcpTxPlan {
+            remote,
+            header: blood_net.wire.TcpHeader {
+                src_port: s.local_port,
+                dst_port: remote.port,
+                seq: s.snd_nxt,
+                ack: s.rcv_nxt,
+                header_len: blood_net.wire.TCP_MIN_HEADER_LEN.to_u8(),
+                flags,
+                window: advertise_window(s),
+                checksum: 0,
+                mss: .None,
+            },
+            tx_offset: flight,
+            payload_len: send_len,
+            is_syn: false,
+            is_fin: want_fin,
+            is_rst: false,
+        })
+    }
+
+    .None
+}
+
+/// Copies `plan.payload_len` bytes starting at `plan.tx_offset` from `tx` ring into `dst`.
+pub fn TcpSocket.peek_tx_payload(s: TcpSocket, offset: u64, mut dst: [u8]) -> u64 {
+    s.tx.peek_at(offset, mut dst)
+}
+
+/// Commits sequence numbers and RTO state after `plan` has been transmitted via `driver.tx_consume`.
+pub fn TcpSocket.commit_tx(mut s: TcpSocket, plan: TcpTxPlan, now_ms: u64) {
+    if plan.is_rst {
+        s.rst_pending = false
+        s.remote = .None
+        return
+    }
+    s.ack_pending = false
+    if plan.is_syn {
+        s.snd_nxt = s.snd_una.add(1)
+        arm_or_clear_rto(mut s, now_ms)
+        return
+    }
+    if plan.payload_len > 0 {
+        s.snd_nxt = s.snd_nxt.add(plan.payload_len.to_u32())
+    }
+    if plan.is_fin {
+        s.fin_seq = s.snd_nxt
+        s.fin_sent = true
+        s.snd_nxt = s.snd_nxt.add(1)
+    }
+    if plan.payload_len > 0 || plan.is_fin {
+        if !s.rto_active {
+            arm_or_clear_rto(mut s, now_ms)
+        }
+    }
+}

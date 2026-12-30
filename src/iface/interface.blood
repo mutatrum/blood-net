@@ -198,6 +198,50 @@ priv fn stage_icmp_echo_reply(
     iface.reply_len = total
 }
 
+priv fn stage_tcp_rst(
+    mut iface: Interface,
+    src_mac_opt: Option<blood_net.wire.MacAddr>,
+    local_mac: blood_net.wire.MacAddr,
+    peer_ip: blood_net.wire.Ipv4Addr,
+    rst_hdr: blood_net.wire.TcpHeader,
+    frame_limit: u64
+) {
+    let eth_len: u64 = if src_mac_opt is .Some(_) { blood_net.wire.ETHERNET_HEADER_LEN } else { 0 }
+    let tcp_len: u64 = rst_hdr.emit_len()
+    let ip_len: u64 = blood_net.wire.IPV4_MIN_HEADER_LEN + tcp_len
+    let total: u64 = eth_len + ip_len
+    if total > frame_limit || total > blood_net.driver.FRAME_SLOT_LEN {
+        return
+    }
+    let ip_id: u16 = take_next_ident(mut iface)
+    if src_mac_opt is .Some(peer_mac) {
+        let eth = blood_net.wire.EthernetHeader {
+            dst: peer_mac,
+            src: local_mac,
+            ether_type: .Ipv4,
+        }
+        let .Ok(_) = try blood_net.wire.emit_ethernet(eth, mut iface.reply_buf[0..eth_len]) else { return }
+    }
+    let .Ok(ip_hdr) = try blood_net.wire.Ipv4Header.new(
+        iface.config.ip_cidr.addr,
+        peer_ip,
+        .Tcp,
+        tcp_len.to_u16(),
+        ip_id,
+        iface.config.default_ttl
+    ) else { return }
+    let ip_end: u64 = eth_len + blood_net.wire.IPV4_MIN_HEADER_LEN
+    let .Ok(_) = try blood_net.wire.emit_ipv4(ip_hdr, mut iface.reply_buf[eth_len..ip_end]) else { return }
+    let .Ok(_) = try blood_net.wire.emit_tcp_in_place(
+        iface.config.ip_cidr.addr,
+        peer_ip,
+        rst_hdr,
+        0,
+        mut iface.reply_buf[ip_end..total]
+    ) else { return }
+    iface.reply_len = total
+}
+
 priv fn handle_ipv4_rx(
     mut iface: Interface,
     pkt: [u8],
@@ -205,6 +249,7 @@ priv fn handle_ipv4_rx(
     local_mac: blood_net.wire.MacAddr,
     now_ms: u64,
     mut sockets: blood_net.socket.SocketSet,
+    iface_mtu: u64,
     frame_limit: u64
 ) -> bool {
     let .Ok(ip_hdr) = try blood_net.wire.parse_ipv4(pkt) else { return false }
@@ -255,6 +300,22 @@ priv fn handle_ipv4_rx(
             let remote = blood_net.wire.IpEndpoint.new(ip_hdr.src, udp_hdr.src_port)
             sockets.deliver_udp(ip_hdr.dst, udp_hdr.dst_port, remote, payload)
         }
+        .Tcp => {
+            if unconfigured || ip_hdr.dst.is_broadcast() || ip_hdr.dst.is_multicast() {
+                return false
+            }
+            let .Ok(tcp_hdr) = try blood_net.wire.parse_tcp(ip_hdr.src, ip_hdr.dst, l4) else { return false }
+            let payload: [u8] = l4[tcp_hdr.header_len_u64()..l4.len()]
+            let remote = blood_net.wire.IpEndpoint.new(ip_hdr.src, tcp_hdr.src_port)
+            match sockets.deliver_tcp(ip_hdr.dst, remote, tcp_hdr, payload, iface_mtu, now_ms) {
+                .None => false
+                .Changed => true
+                .SendRst(rst_hdr) => {
+                    stage_tcp_rst(mut iface, src_mac_opt, local_mac, ip_hdr.src, rst_hdr, frame_limit)
+                    false
+                }
+            }
+        }
         _ => false
     }
 }
@@ -266,10 +327,11 @@ priv fn handle_rx_frame(
     local_mac: blood_net.wire.MacAddr,
     now_ms: u64,
     mut sockets: blood_net.socket.SocketSet,
+    iface_mtu: u64,
     frame_limit: u64
 ) -> bool {
     match medium {
-        .Ip => handle_ipv4_rx(mut iface, frame, .None, local_mac, now_ms, mut sockets, frame_limit)
+        .Ip => handle_ipv4_rx(mut iface, frame, .None, local_mac, now_ms, mut sockets, iface_mtu, frame_limit)
         .Ethernet => {
             let .Ok(eth) = try blood_net.wire.parse_ethernet(frame) else { return false }
             if eth.dst != local_mac && !eth.dst.is_broadcast() && !eth.dst.is_multicast() {
@@ -287,7 +349,7 @@ priv fn handle_rx_frame(
                     }
                     false
                 }
-                .Ipv4 => handle_ipv4_rx(mut iface, l3, .Some(eth.src), local_mac, now_ms, mut sockets, frame_limit)
+                .Ipv4 => handle_ipv4_rx(mut iface, l3, .Some(eth.src), local_mac, now_ms, mut sockets, iface_mtu, frame_limit)
                 _ => false
             }
         }
@@ -408,6 +470,62 @@ priv fn emit_udp_frame<D: blood_net.driver.NetDriver>(
     }
 }
 
+priv fn emit_tcp_frame<D: blood_net.driver.NetDriver>(
+    mut iface: Interface,
+    mut driver: D,
+    sockets: blood_net.socket.SocketSet,
+    slot: u64,
+    medium: blood_net.driver.Medium,
+    local_mac: blood_net.wire.MacAddr,
+    dst_mac: blood_net.wire.MacAddr,
+    plan: blood_net.socket.TcpTxPlan
+) -> bool {
+    let eth_len: u64 = if medium is .Ethernet { blood_net.wire.ETHERNET_HEADER_LEN } else { 0 }
+    let tcp_hdr_len: u64 = plan.header.emit_len()
+    let tcp_len: u64 = tcp_hdr_len + plan.payload_len
+    let ip_len: u64 = blood_net.wire.IPV4_MIN_HEADER_LEN + tcp_len
+    let total_len: u64 = eth_len + ip_len
+
+    let .Some(tx_tok) = driver.tx_poll(total_len) else { return false }
+    let src_ip: blood_net.wire.Ipv4Addr = iface.config.ip_cidr.addr
+    let ttl: u8 = iface.config.default_ttl
+    let ip_id: u16 = take_next_ident(mut iface)
+
+    driver.tx_consume(move tx_tok, total_len) { mut dst =>
+        if medium is .Ethernet {
+            let eth = blood_net.wire.EthernetHeader {
+                dst: dst_mac,
+                src: local_mac,
+                ether_type: .Ipv4,
+            }
+            let .Ok(_) = try blood_net.wire.emit_ethernet(eth, mut dst[0..eth_len]) else { return 0 }
+        }
+        let .Ok(ip_hdr) = try blood_net.wire.Ipv4Header.new(
+            src_ip,
+            plan.remote.addr,
+            .Tcp,
+            tcp_len.to_u16(),
+            ip_id,
+            ttl
+        ) else { return 0 }
+        let ip_end: u64 = eth_len + blood_net.wire.IPV4_MIN_HEADER_LEN
+        let .Ok(_) = try blood_net.wire.emit_ipv4(ip_hdr, mut dst[eth_len..ip_end]) else { return 0 }
+        if plan.payload_len > 0 {
+            let payload_start: u64 = ip_end + tcp_hdr_len
+            let copied: u64 = sockets.peek_tcp_tx_payload(slot, plan.tx_offset, mut dst[payload_start..total_len])
+            if copied != plan.payload_len { return 0 }
+        }
+        let .Ok(_) = try blood_net.wire.emit_tcp_in_place(
+            src_ip,
+            plan.remote.addr,
+            plan.header,
+            plan.payload_len,
+            mut dst[ip_end..total_len]
+        ) else { return 0 }
+        total_len
+    }
+}
+
 /// Drives one deterministic poll cycle of RX processing, ARP/ICMP replies, and UDP socket egress.
 /// Completely zero-allocation (`@budget(max_heap_allocs: 0)` safe).
 pub fn Interface.poll<D: blood_net.driver.NetDriver>(
@@ -455,6 +573,7 @@ pub fn Interface.poll<D: blood_net.driver.NetDriver>(
             local_mac,
             now_ms,
             mut sockets,
+            mtu,
             frame_limit
         )
         driver.rx_release(move rx_tok)
@@ -467,7 +586,12 @@ pub fn Interface.poll<D: blood_net.driver.NetDriver>(
         }
     }
 
-    // 3. Bounded UDP egress loop across sockets
+    // 3. Advance TCP timers (RTO retransmit / TIME_WAIT expiry)
+    if sockets.poll_tcp_timers(now_ms) {
+        result.socket_changed = true
+    }
+
+    // 4. Bounded UDP & TCP egress loop across sockets
     let cap: u64 = sockets.capacity()
     if cap == 0 || iface.reply_len > 0 {
         return result
@@ -535,6 +659,67 @@ pub fn Interface.poll<D: blood_net.driver.NetDriver>(
             inspected = 0
         } else {
             // Driver TX queue is full; keep datagram queued for next poll
+            break
+        }
+    }
+
+    // 5. Bounded TCP egress loop across sockets
+    let tcp_inspected: u64 = 0
+    while tx_attempts < max_burst && tcp_inspected < cap {
+        let start_slot: u64 = iface.tx_cursor % cap
+        let found: Option<(u64, blood_net.socket.TcpTxPlan)> = match sockets.find_next_tcp_tx(start_slot, mtu) {
+            .Some(v) => .Some(v)
+            .None => if start_slot > 0 { sockets.find_next_tcp_tx(0, mtu) } else { .None }
+        }
+        let .Some((slot, plan)) = found else { break }
+
+        let eth_len: u64 = if medium is .Ethernet { blood_net.wire.ETHERNET_HEADER_LEN } else { 0 }
+        let ip_len: u64 = blood_net.wire.IPV4_MIN_HEADER_LEN + plan.header.emit_len() + plan.payload_len
+        let total_len: u64 = eth_len + ip_len
+        if ip_len > mtu || total_len > frame_limit {
+            iface.tx_cursor = (slot + 1) % cap
+            tcp_inspected += 1
+            continue
+        }
+
+        let dst_mac: blood_net.wire.MacAddr = match medium {
+            .Ip => blood_net.wire.MacAddr.zero()
+            .Ethernet => {
+                match select_next_hop(iface.config, local_mac, plan.remote.addr) {
+                    .DirectMac(mac) => mac
+                    .Unroutable => {
+                        iface.tx_cursor = (slot + 1) % cap
+                        tcp_inspected += 1
+                        continue
+                    }
+                    .ResolveIp(next_hop_ip) => {
+                        match iface.arp.lookup(next_hop_ip, now_ms) {
+                            .Some(mac) => mac
+                            .None => {
+                                if iface.arp.should_request(next_hop_ip, now_ms) {
+                                    if emit_arp_request(mut driver, local_mac, iface.config.ip_cidr.addr, next_hop_ip) {
+                                        result.tx_frames += 1
+                                        tx_attempts += 1
+                                    }
+                                }
+                                iface.tx_cursor = (slot + 1) % cap
+                                tcp_inspected += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if emit_tcp_frame(mut iface, mut driver, sockets, slot, medium, local_mac, dst_mac, plan) {
+            sockets.commit_tcp_tx(slot, plan, now_ms)
+            result.tx_frames += 1
+            result.socket_changed = true
+            tx_attempts += 1
+            iface.tx_cursor = (slot + 1) % cap
+            tcp_inspected = 0
+        } else {
             break
         }
     }
